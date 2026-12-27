@@ -223,8 +223,48 @@ const migrations: Migration[] = [
       ALTER TABLE source_folders ADD COLUMN scan_state TEXT NOT NULL DEFAULT 'idle';
       ALTER TABLE source_folders ADD COLUMN scan_error TEXT;
     `
+  },
+  {
+    // Pausing used to rewrite job rows, which left them stuck. It is a setting now.
+    version: 6,
+    name: "processing_state",
+    sql: `
+      UPDATE jobs SET status = 'queued' WHERE status = 'paused';
+    `
+  },
+  {
+    // Without it, deleting one detected speaker reads the speaker turns of the whole library.
+    version: 7,
+    name: "speaker_turns_by_speaker",
+    sql: `
+      CREATE INDEX speaker_turns_speaker_idx ON speaker_turns(media_speaker_id);
+    `
+  },
+  {
+    // The scheduler looks for outdated chunks all the time. Without it, that reads the text of the whole library.
+    version: 8,
+    name: "chunk_versions",
+    sql: `
+      CREATE INDEX search_chunks_version_idx ON search_chunks(media_id, embedding_version, enrichment_version);
+    `
   }
 ]
+
+/**
+ * Migrations recorded in an index that this build does not know. A different
+ * build can reuse the same data folder and take the schema in another
+ * direction, so the version number alone is not enough: names must match too.
+ */
+export function findUnknownMigrations(db: Database.Database): string[] {
+  const hasTable = db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
+  ).get()
+  if (!hasTable) return []
+  const known = new Map(migrations.map((migration) => [migration.version, migration.name]))
+  return (db.prepare("SELECT version, name FROM schema_migrations ORDER BY version").all() as Array<{ version: number; name: string }>)
+    .filter((row) => known.get(row.version) !== row.name)
+    .map((row) => `${row.version}:${row.name}`)
+}
 
 export function migrate(db: Database.Database): void {
   db.exec(`

@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import type { TranscriptTopic } from "@vod-search/contracts"
 import { enrichmentJsonSchema, validateTranscriptTopics, topicAnalysisInstructions } from "./topic-analysis.js"
-import { runProcess } from "./process.js"
+import { explainError, runProcess } from "./process.js"
 
 export const MAX_CODEX_TRANSCRIPT_CHARACTERS = 500_000
 export const MAX_CODEX_TOPICS = 120
@@ -54,12 +54,12 @@ export class CodexEnricher {
     return probeCodex(this.options.executablePath, this.options.executablePrefixArgs, this.options.env)
   }
 
-  async enrichTranscript(segments: TranscriptTopicInputSegment[]): Promise<TranscriptTopic[]> {
+  async enrichTranscript(segments: TranscriptTopicInputSegment[], signal?: AbortSignal): Promise<TranscriptTopic[]> {
     if (!this.options || !this.schemaPath) throw new Error("Codex enricher has not been started")
     if (segments.length === 0) return []
     const characters = segments.reduce((total, segment) => total + segment.text.length, 0)
     if (characters > MAX_CODEX_TRANSCRIPT_CHARACTERS) {
-      throw new Error(`A transcript cannot exceed ${MAX_CODEX_TRANSCRIPT_CHARACTERS.toLocaleString()} characters for topic analysis`)
+      throw new Error(`This transcript is too long to summarize. The limit is ${MAX_CODEX_TRANSCRIPT_CHARACTERS.toLocaleString()} characters.`)
     }
 
     const temporaryPath = await mkdtemp(join(tmpdir(), "vod-search-codex-"))
@@ -82,12 +82,14 @@ export class CodexEnricher {
         "-"
       ], {
         cwd: this.options.workspacePath,
-        signal: AbortSignal.timeout(10 * 60_000),
+        signal: AbortSignal.any([AbortSignal.timeout(10 * 60_000), ...(signal ? [signal] : [])]),
         env: this.options.env,
         stdin: Readable.from([buildEnrichmentPrompt(segments)])
       })
       const rawOutput = await readFile(outputPath, "utf8").catch(() => result.stdout)
       return validateTranscriptTopics(segments, JSON.parse(rawOutput))
+    } catch (error) {
+      throw explainError("Codex could not summarize this video. Check that Codex is signed in, then retry.", error)
     } finally {
       await rm(temporaryPath, { recursive: true, force: true })
     }

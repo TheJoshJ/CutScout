@@ -24,6 +24,7 @@ export interface MediaRow {
   quick_fingerprint: string
   availability: "available" | "missing"
   highest_completed_stage: IndexStage
+  has_audio: number | null
 }
 
 export interface JobRow {
@@ -37,6 +38,7 @@ export interface JobRow {
   error: string | null
   created_at_ms: number
   updated_at_ms: number
+  file_missing?: number
 }
 
 export interface SpeakerProfileRow {
@@ -45,6 +47,12 @@ export interface SpeakerProfileRow {
   sample_count: number
   created_at_ms: number
   updated_at_ms: number
+}
+
+export interface SpeakerTurnRow {
+  media_speaker_id: number
+  start_ms: number
+  end_ms: number
 }
 
 export interface SpeakerProfileWithEmbedding {
@@ -68,11 +76,29 @@ export function mapSourceFolder(row: SourceFolderRow): SourceFolder {
 }
 
 export function mapMedia(row: MediaRow): MediaAsset {
-  return { id: row.id, sourceFolderId: row.source_folder_id, displayName: row.display_name, relativePath: row.relative_path, durationMs: row.duration_ms, sizeBytes: row.size_bytes, createdAtMs: row.created_at_ms, modifiedAtMs: row.modified_at_ms, quickFingerprint: row.quick_fingerprint, availability: row.availability, highestCompletedStage: row.highest_completed_stage }
+  return { id: row.id, sourceFolderId: row.source_folder_id, displayName: row.display_name, relativePath: row.relative_path, durationMs: row.duration_ms, sizeBytes: row.size_bytes, createdAtMs: row.created_at_ms, modifiedAtMs: row.modified_at_ms, quickFingerprint: row.quick_fingerprint, availability: row.availability, highestCompletedStage: row.highest_completed_stage, hasAudio: row.has_audio === null ? null : row.has_audio === 1 }
 }
 
 export function mapSpeakerProfile(row: SpeakerProfileRow): SpeakerProfile {
   return { id: row.id, name: row.name, sampleCount: row.sample_count, createdAtMs: row.created_at_ms, updatedAtMs: row.updated_at_ms }
+}
+
+/** The speaker whose turn covers most of each transcript line. Both lists are ordered by start time. */
+export function assignSpeakers(segments: Array<{ start_ms: number; end_ms: number }>, turns: SpeakerTurnRow[]): Array<number | null> {
+  let firstTurn = 0
+  return segments.map((segment) => {
+    while (firstTurn < turns.length && turns[firstTurn]!.end_ms <= segment.start_ms) firstTurn += 1
+    let speaker: number | null = null
+    let longestOverlap = 0
+    for (let index = firstTurn; index < turns.length && turns[index]!.start_ms < segment.end_ms; index += 1) {
+      const turn = turns[index]!
+      const overlap = Math.min(turn.end_ms, segment.end_ms) - Math.max(turn.start_ms, segment.start_ms)
+      if (overlap <= longestOverlap) continue
+      speaker = turn.media_speaker_id
+      longestOverlap = overlap
+    }
+    return speaker
+  })
 }
 
 export function fallbackSpeakerName(label: string): string {
@@ -155,5 +181,5 @@ export function jsonStringField(json: string, field: string): string[] {
 }
 
 export function mapJob(row: JobRow): Job {
-  return { id: row.id, mediaId: row.media_id, stage: row.stage, status: row.status, priority: row.priority, progress: row.progress, attempts: row.attempts, error: row.error, createdAtMs: row.created_at_ms, updatedAtMs: row.updated_at_ms }
+  return { id: row.id, mediaId: row.media_id, stage: row.stage, status: row.status, priority: row.priority, progress: row.progress, attempts: row.attempts, error: row.error, createdAtMs: row.created_at_ms, updatedAtMs: row.updated_at_ms, ...(row.file_missing ? { fileMissing: true } : {}) }
 }

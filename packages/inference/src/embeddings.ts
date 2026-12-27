@@ -18,17 +18,17 @@ export function buildSemanticPassage(input: {
 
 export class BgeEmbedder {
   private extractor: FeatureExtractionPipeline | null = null
+  private extractorThreads = 0
+  private lastCall: Promise<unknown> = Promise.resolve()
 
-  constructor(private readonly modelPath: string) {}
+  constructor(
+    private readonly modelPath: string,
+    /** Asked before every call, so that a new speed setting applies at once. Zero uses every processor core. */
+    private readonly threads: () => number = () => 0
+  ) {}
 
   async start(): Promise<void> {
-    if (this.extractor) return
-    env.allowRemoteModels = false
-    this.extractor = await pipeline("feature-extraction", this.modelPath, {
-      local_files_only: true,
-      device: "cpu",
-      dtype: "fp32"
-    })
+    await this.inTurn(() => this.load())
   }
 
   async embedPassages(texts: string[]): Promise<Float32Array[]> {
@@ -40,14 +40,39 @@ export class BgeEmbedder {
   }
 
   async close(): Promise<void> {
+    await this.inTurn(() => this.unload())
+  }
+
+  /** The model cannot be replaced while it is working. */
+  private inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const call = this.lastCall.then(work)
+    this.lastCall = call.catch(() => undefined)
+    return call
+  }
+
+  private async load(): Promise<FeatureExtractionPipeline> {
+    const threads = this.threads()
+    if (this.extractor && this.extractorThreads === threads) return this.extractor
+    await this.unload()
+    env.allowRemoteModels = false
+    this.extractorThreads = threads
+    this.extractor = await pipeline("feature-extraction", this.modelPath, {
+      local_files_only: true,
+      device: "cpu",
+      dtype: "fp32",
+      session_options: { intraOpNumThreads: threads }
+    })
+    return this.extractor
+  }
+
+  private async unload(): Promise<void> {
     await this.extractor?.dispose()
     this.extractor = null
   }
 
   private async embed(texts: string[]): Promise<Float32Array[]> {
     if (texts.length === 0) return []
-    await this.start()
-    const output = await this.extractor!(texts, { pooling: "mean", normalize: true })
+    const output = await this.inTurn(async () => (await this.load())(texts, { pooling: "mean", normalize: true }))
     if (output.dims.length !== 2 || output.dims[1] !== 384) {
       throw new Error(`Expected 384-dimensional BGE embeddings, received [${output.dims.join(", ")}]`)
     }

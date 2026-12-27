@@ -1,9 +1,7 @@
-import { access, mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { createRequire } from "node:module"
 import type { SpeakerEngineStatus } from "@vod-search/contracts"
-import { runProcess } from "./process.js"
+import { pathExists } from "./files.js"
 
 const require = createRequire(import.meta.url)
 
@@ -68,12 +66,8 @@ export interface SherpaRuntime {
 }
 
 export interface SherpaOptions extends SherpaRuntime {
-  ffmpegPath: string
-  mediaPath: string
-  threads?: number
-  clusteringThreshold?: number
-  signal?: AbortSignal
-  onProgress?: (progress: number) => void
+  wavPath: string
+  threads: number
 }
 
 export class SherpaManager {
@@ -85,7 +79,7 @@ export class SherpaManager {
       : {
           state: "missing",
           stage: "idle",
-          error: "The bundled Sherpa ONNX speaker models are missing from this build."
+          error: "Speaker detection is missing from this build. Reinstall CutScout to restore it."
         }
   }
 
@@ -104,94 +98,77 @@ export function getSherpaNativeLibraryPath(): string {
   return resolve(dirname(require.resolve("sherpa-onnx-node")), "..", "sherpa-onnx-win-x64")
 }
 
-export async function diarizeWithSherpa(options: SherpaOptions): Promise<SherpaResult> {
-  const workingDirectory = await mkdtemp(join(tmpdir(), "vod-search-sherpa-"))
-  const wavPath = join(workingDirectory, "audio.wav")
-  try {
-    options.signal?.throwIfAborted()
-    await runProcess(options.ffmpegPath, [
-      "-hide_banner", "-loglevel", "error", "-y",
-      "-i", options.mediaPath,
-      "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
-      wavPath
-    ], { signal: options.signal })
-    options.onProgress?.(0.08)
-    options.signal?.throwIfAborted()
-
-    const sherpa = loadSherpa()
-    const wave = sherpa.readWave(wavPath, false)
-    const diarizer = new sherpa.OfflineSpeakerDiarization({
-      segmentation: {
-        pyannote: { model: options.segmentationModelPath },
-        numThreads: options.threads ?? 4,
-        provider: "cpu"
-      },
-      embedding: {
-        model: options.embeddingModelPath,
-        numThreads: options.threads ?? 4,
-        provider: "cpu"
-      },
-      clustering: {
-        numClusters: -1,
-        threshold: options.clusteringThreshold ?? 0.5
-      },
-      minDurationOn: 0.2,
-      minDurationOff: 0.5
-    })
-    const durationMs = Math.round(wave.samples.length / wave.sampleRate * 1000)
-    const chunkSamples = DIARIZATION_CHUNK_SECONDS * wave.sampleRate
-    const chunkCount = Math.max(1, Math.ceil(wave.samples.length / chunkSamples))
-    const turns: SherpaTurn[] = []
-    for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
-      options.signal?.throwIfAborted()
-      const sampleOffset = chunkIndex * chunkSamples
-      const chunk = wave.samples.subarray(sampleOffset, Math.min(wave.samples.length, sampleOffset + chunkSamples))
-      const timeOffsetSeconds = sampleOffset / wave.sampleRate
-      const rawSegments = diarizer.process(chunk)
-      turns.push(...rawSegments.map((segment) => ({
-        label: `chunk-${chunkIndex + 1}-speaker-${segment.speaker + 1}`,
-        startMs: Math.max(0, Math.round((timeOffsetSeconds + segment.start) * 1000)),
-        endMs: Math.min(durationMs, Math.round((timeOffsetSeconds + segment.end) * 1000))
-      })).filter((turn) => turn.endMs > turn.startMs))
-      options.onProgress?.(0.08 + 0.62 * ((chunkIndex + 1) / chunkCount))
-    }
-    turns.sort((left, right) => left.startMs - right.startMs || left.endMs - right.endMs)
-    options.signal?.throwIfAborted()
-
-    const labels = [...new Set(turns.map((turn) => turn.label))]
-    const extractor = new sherpa.SpeakerEmbeddingExtractor({
-      model: options.embeddingModelPath,
-      numThreads: options.threads ?? 4,
+/** Blocks its thread for minutes, so it belongs in a process of its own. */
+export function diarizeWithSherpa(options: SherpaOptions, onProgress: (progress: number) => void): SherpaResult {
+  const sherpa = loadSherpa()
+  const wave = sherpa.readWave(options.wavPath, false)
+  const diarizer = new sherpa.OfflineSpeakerDiarization({
+    segmentation: {
+      pyannote: { model: options.segmentationModelPath },
+      numThreads: options.threads,
       provider: "cpu"
-    })
-    const speakers: SherpaSpeaker[] = []
-    for (const [index, label] of labels.entries()) {
-      options.signal?.throwIfAborted()
-      const samples = collectSpeakerSamples(wave.samples, wave.sampleRate, turns, label)
-      if (samples.length === 0) continue
-      const stream = extractor.createStream()
-      stream.acceptWaveform({ samples, sampleRate: wave.sampleRate })
-      stream.inputFinished()
-      if (!extractor.isReady(stream)) throw new Error(`Not enough speech was available to identify ${label}.`)
-      const embedding = Array.from(extractor.compute(stream, false))
-      speakers.push({ label, embedding })
-      options.onProgress?.(0.70 + 0.29 * ((index + 1) / labels.length))
-    }
+    },
+    embedding: {
+      model: options.embeddingModelPath,
+      numThreads: options.threads,
+      provider: "cpu"
+    },
+    clustering: {
+      numClusters: -1,
+      threshold: 0.5
+    },
+    minDurationOn: 0.2,
+    minDurationOff: 0.5
+  })
+  const durationMs = Math.round(wave.samples.length / wave.sampleRate * 1000)
+  const chunkSamples = DIARIZATION_CHUNK_SECONDS * wave.sampleRate
+  const chunkCount = Math.ceil(wave.samples.length / chunkSamples)
+  const turns: SherpaTurn[] = []
+  for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
+    const sampleOffset = chunkIndex * chunkSamples
+    const chunk = wave.samples.subarray(sampleOffset, Math.min(wave.samples.length, sampleOffset + chunkSamples))
+    const timeOffsetSeconds = sampleOffset / wave.sampleRate
+    const rawSegments = diarizer.process(chunk)
+    turns.push(...rawSegments.map((segment) => ({
+      label: `chunk-${chunkIndex + 1}-speaker-${segment.speaker + 1}`,
+      startMs: Math.max(0, Math.round((timeOffsetSeconds + segment.start) * 1000)),
+      endMs: Math.min(durationMs, Math.round((timeOffsetSeconds + segment.end) * 1000))
+    })).filter((turn) => turn.endMs > turn.startMs))
+    onProgress(0.08 + 0.62 * ((chunkIndex + 1) / chunkCount))
+  }
+  turns.sort((left, right) => left.startMs - right.startMs || left.endMs - right.endMs)
 
-    const speechMsByLabel = new Map<string, number>()
-    for (const turn of turns) {
-      speechMsByLabel.set(turn.label, (speechMsByLabel.get(turn.label) ?? 0) + turn.endMs - turn.startMs)
-    }
-    const clustered = clusterLocalSpeakers(speakers, LOCAL_SPEAKER_CLUSTER_THRESHOLD, speechMsByLabel)
-    return {
-      speakers: clustered.speakers,
-      turns: turns.flatMap((turn) => {
-        const label = clustered.labels.get(turn.label)
-        return label ? [{ ...turn, label }] : []
-      })
-    }
-  } finally {
-    await rm(workingDirectory, { recursive: true, force: true })
+  const labels = [...new Set(turns.map((turn) => turn.label))]
+  const extractor = new sherpa.SpeakerEmbeddingExtractor({
+    model: options.embeddingModelPath,
+    numThreads: options.threads,
+    provider: "cpu"
+  })
+  const speakers: SherpaSpeaker[] = []
+  for (const [index, label] of labels.entries()) {
+    const samples = collectSpeakerSamples(wave.samples, wave.sampleRate, turns, label)
+    if (samples.length === 0) continue
+    const stream = extractor.createStream()
+    stream.acceptWaveform({ samples, sampleRate: wave.sampleRate })
+    stream.inputFinished()
+    // Too little speech to recognise this voice; the other voices still count.
+    if (!extractor.isReady(stream)) continue
+    const embedding = Array.from(extractor.compute(stream, false))
+    speakers.push({ label, embedding })
+    onProgress(0.70 + 0.29 * ((index + 1) / labels.length))
+  }
+
+  const speechMsByLabel = new Map<string, number>()
+  for (const turn of turns) {
+    speechMsByLabel.set(turn.label, (speechMsByLabel.get(turn.label) ?? 0) + turn.endMs - turn.startMs)
+  }
+  const clustered = clusterLocalSpeakers(speakers, LOCAL_SPEAKER_CLUSTER_THRESHOLD, speechMsByLabel)
+  return {
+    speakers: clustered.speakers,
+    turns: turns.flatMap((turn) => {
+      const label = clustered.labels.get(turn.label)
+      return label ? [{ ...turn, label }] : []
+    })
   }
 }
 
@@ -351,8 +328,4 @@ async function pathsExist(paths: string[]): Promise<boolean> {
 function loadSherpa(): SherpaModule {
   loadedSherpa ??= require("sherpa-onnx-node") as SherpaModule
   return loadedSherpa
-}
-
-async function pathExists(path: string): Promise<boolean> {
-  try { await access(path); return true } catch { return false }
 }

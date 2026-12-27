@@ -6,6 +6,23 @@ export interface ParsedSubtitleSegment {
   text: string
 }
 
+interface SubtitleCue {
+  startMs: number
+  endMs: number
+  lines: string[]
+}
+
+/** Reads subtitle bytes as Unicode, or as Western European text when they are not valid UTF-8. */
+export function decodeSubtitle(bytes: Uint8Array): string {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes)
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes)
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+  } catch {
+    return new TextDecoder("windows-1252").decode(bytes)
+  }
+}
+
 export function parseSubtitle(content: string, extension: string): ParsedSubtitleSegment[] {
   const normalizedExtension = extension.toLowerCase().replace(/^\./, "")
   if (normalizedExtension === "ass" || normalizedExtension === "ssa") return parseAss(content)
@@ -24,7 +41,7 @@ export function parseVtt(content: string): ParsedSubtitleSegment[] {
 }
 
 function parseTimedBlocks(content: string, separator: RegExp): ParsedSubtitleSegment[] {
-  const segments: ParsedSubtitleSegment[] = []
+  const cues: SubtitleCue[] = []
   for (const rawBlock of content.split(separator)) {
     const lines = rawBlock.split(/\r?\n/).map((line) => line.trim())
     const timingIndex = lines.findIndex((line) => line.includes("-->"))
@@ -39,14 +56,13 @@ function parseTimedBlocks(content: string, separator: RegExp): ParsedSubtitleSeg
     const endMs = parseTimestamp(rawEnd)
     if (startMs === null || endMs === null || endMs <= startMs) continue
 
-    const text = cleanSubtitleText(lines.slice(timingIndex + 1).join(" "))
-    if (text) segments.push({ startMs, endMs, text })
+    cues.push({ startMs, endMs, lines: cleanSubtitleLines(lines.slice(timingIndex + 1)) })
   }
-  return deduplicateAdjacent(segments)
+  return keepNewText(cues)
 }
 
 export function parseAss(content: string): ParsedSubtitleSegment[] {
-  const segments: ParsedSubtitleSegment[] = []
+  const cues: SubtitleCue[] = []
   for (const line of content.replace(/^\uFEFF/, "").split(/\r?\n/)) {
     if (!line.startsWith("Dialogue:")) continue
     const fields = line.slice("Dialogue:".length).split(",")
@@ -54,10 +70,9 @@ export function parseAss(content: string): ParsedSubtitleSegment[] {
     const startMs = parseTimestamp(fields[1]!.trim())
     const endMs = parseTimestamp(fields[2]!.trim())
     if (startMs === null || endMs === null || endMs <= startMs) continue
-    const text = cleanSubtitleText(fields.slice(9).join(",").replace(/\\N/gi, " "))
-    if (text) segments.push({ startMs, endMs, text })
+    cues.push({ startMs, endMs, lines: cleanSubtitleLines(fields.slice(9).join(",").split(/\\N/i)) })
   }
-  return deduplicateAdjacent(segments)
+  return keepNewText(cues)
 }
 
 export function parseTimestamp(value: string): number | null {
@@ -71,8 +86,10 @@ export function parseTimestamp(value: string): number | null {
   return ((hours * 60 + minutes) * 60 + seconds) * 1000 + Number(fraction)
 }
 
-function cleanSubtitleText(text: string): string {
-  return stripSubtitleMarkup(decodeSubtitleEntities(text)).replace(/\s+/g, " ").trim()
+function cleanSubtitleLines(lines: string[]): string[] {
+  return lines
+    .map((line) => stripSubtitleMarkup(decodeSubtitleEntities(line)).replace(/\s+/g, " ").trim())
+    .filter(Boolean)
 }
 
 function decodeSubtitleEntities(text: string): string {
@@ -138,17 +155,31 @@ function stripSubtitleMarkup(text: string): string {
   return output
 }
 
-function deduplicateAdjacent(segments: ParsedSubtitleSegment[]): ParsedSubtitleSegment[] {
+/**
+ * Rolling captions show each line again in the cues that follow it, so a cue
+ * that touches the previous one only adds the lines below the repeated ones.
+ */
+function keepNewText(cues: SubtitleCue[]): ParsedSubtitleSegment[] {
   const output: ParsedSubtitleSegment[] = []
-  for (const segment of segments.sort((a, b) => a.startMs - b.startMs)) {
-    const previous = output.at(-1)
-    if (previous && previous.text === segment.text && segment.startMs <= previous.endMs + 250) {
-      previous.endMs = Math.max(previous.endMs, segment.endMs)
-    } else {
-      output.push({ ...segment })
-    }
+  let previous: SubtitleCue | undefined
+  for (const cue of cues.filter((item) => item.lines.length > 0).sort((a, b) => a.startMs - b.startMs)) {
+    const touches = previous && cue.startMs <= previous.endMs + 250
+    const lines = touches ? cue.lines.slice(countRepeatedLines(previous!.lines, cue.lines)) : cue.lines
+    const last = output.at(-1)
+    if (lines.length > 0) output.push({ startMs: cue.startMs, endMs: cue.endMs, text: lines.join(" ") })
+    else if (last) last.endMs = Math.max(last.endMs, cue.endMs)
+    previous = cue
   }
   return output
+}
+
+/** How many lines at the end of one cue come back at the top of the next. */
+function countRepeatedLines(earlier: string[], later: string[]): number {
+  for (let first = 0; first < earlier.length; first += 1) {
+    const repeated = earlier.slice(first)
+    if (repeated.every((line, index) => line === later[index])) return repeated.length
+  }
+  return 0
 }
 
 export function toTranscriptSegments(

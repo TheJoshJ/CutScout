@@ -2,39 +2,31 @@ import { Slot } from "@radix-ui/react-slot"
 import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "@/lib/utils"
 
-const buttonVariants = cva(
-  "inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md text-xs font-medium transition-[background-color,border-color,color,box-shadow,transform] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/35 active:translate-y-px disabled:pointer-events-none disabled:translate-y-0 disabled:opacity-45 [&_svg]:pointer-events-none [&_svg]:size-3.5",
+export const buttonVariants = cva(
+  "no-drag inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md whitespace-nowrap font-[560] transition-[background-color,border-color,color,opacity] duration-100 disabled:pointer-events-none disabled:opacity-45 aria-disabled:pointer-events-none aria-disabled:opacity-45 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
   {
     variants: {
       variant: {
-        default: "bg-primary text-primary-foreground shadow-xs hover:bg-primary/92 hover:shadow-sm",
-        destructive: "bg-destructive text-destructive-foreground shadow-xs hover:bg-destructive/90",
-        outline: "border border-input bg-background/65 shadow-xs hover:border-ring/35 hover:bg-accent hover:text-accent-foreground",
-        secondary: "bg-secondary text-secondary-foreground hover:bg-secondary/80",
-        ghost: "hover:bg-accent hover:text-accent-foreground",
-        link: "text-primary underline-offset-4 hover:underline"
+        default: "bg-primary text-primary-foreground hover:opacity-88",
+        mark: "bg-mark text-mark-foreground hover:bg-[color-mix(in_oklab,var(--mark)_88%,black)]",
+        outline: "border border-input bg-card hover:border-muted-foreground",
+        ghost: "text-muted-foreground hover:bg-hover hover:text-foreground data-[state=open]:bg-selected data-[state=open]:text-foreground",
+        destructive: "bg-destructive text-destructive-foreground hover:opacity-88",
+        link: "h-auto! px-0! text-info underline-offset-3 hover:underline"
       },
       size: {
-        default: "h-9 px-3.5 py-2",
-        sm: "h-8 rounded-md px-3 text-xs",
-        lg: "h-10 px-5",
-        icon: "size-9",
-        "icon-sm": "size-8"
+        sm: "h-7 px-2.5 text-xs",
+        default: "h-8 px-3 text-sm",
+        lg: "h-10 px-4 text-base",
+        icon: "size-8",
+        "icon-sm": "size-7"
       }
     },
     defaultVariants: { variant: "default", size: "default" }
   }
 )
 
-export function Button({
-  className,
-  variant,
-  size,
-  asChild = false,
-  ...props
-}: React.ComponentProps<"button"> & VariantProps<typeof buttonVariants> & { asChild?: boolean }): React.JSX.Element {
+export function Button({ className, variant, size, asChild = false, type, ...props }: React.ComponentProps<"button"> & VariantProps<typeof buttonVariants> & { asChild?: boolean }): React.JSX.Element {
   const Comp = asChild ? Slot : "button"
-  return <Comp data-slot="button" className={cn(buttonVariants({ variant, size, className }))} {...props} />
+  return <Comp data-slot="button" {...(asChild ? {} : { type: type ?? "button" })} className={cn(buttonVariants({ variant, size, className }))} {...props} />
 }
-
-export { buttonVariants }

@@ -1,5 +1,11 @@
 import { z } from "zod"
 
+/** Imported captions are searchable offline. They have no local media file. */
+export const captionLibraryId = "youtube-captions"
+export function youtubeId(mediaId: string): string | undefined {
+  return /^youtube:([a-zA-Z0-9_-]{11})$/.exec(mediaId)?.[1]
+}
+
 export const indexStageSchema = z.enum([
   "discovered",
   "probed",
@@ -61,7 +67,9 @@ export const mediaAssetSchema = z.object({
   modifiedAtMs: z.number().int().nonnegative(),
   quickFingerprint: z.string(),
   availability: z.enum(["available", "missing"]),
-  highestCompletedStage: indexStageSchema
+  highestCompletedStage: indexStageSchema,
+  /** Null until the file has been read. */
+  hasAudio: z.boolean().nullable()
 })
 export type MediaAsset = z.infer<typeof mediaAssetSchema>
 
@@ -199,6 +207,8 @@ export type TranscriptTopic = z.infer<typeof transcriptTopicSchema>
 
 export const jobSchema = z.object({
   blockedReason: z.string().optional(),
+  /** The job waits because the video's file is missing. Only worked out for lists. */
+  fileMissing: z.boolean().optional(),
   id: z.string(),
   mediaId: z.string().nullable(),
   stage: jobStageSchema,
@@ -219,13 +229,18 @@ export const libraryStatsSchema = z.object({
   missingMedia: z.number().int().nonnegative(),
   totalDurationMs: z.number().int().nonnegative(),
   searchableChunks: z.number().int().nonnegative(),
+  meaning: z.object({
+    ready: z.number().int().nonnegative(),
+    total: z.number().int().nonnegative(),
+    available: z.boolean()
+  }).optional(),
   queuedJobs: z.number().int().nonnegative(),
   runningJobs: z.number().int().nonnegative(),
   failedJobs: z.number().int().nonnegative()
 })
 export type LibraryStats = z.infer<typeof libraryStatsSchema>
 
-export const modelRoleSchema = z.enum(["transcription", "embedding", "diarization"])
+export const modelRoleSchema = z.enum(["transcription", "embedding", "diarization", "acceleration"])
 export type ModelRole = z.infer<typeof modelRoleSchema>
 
 export const modelManifestEntrySchema = z.object({

@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from "electron"
+import { contextBridge, ipcRenderer, webUtils } from "electron"
 import {
   ipcChannels,
   type ResourceMode,
@@ -13,6 +13,11 @@ function subscribe(channel: string, listener: () => void): () => void {
 }
 
 const api: VodSearchApi = {
+  app: {
+    info: () => ipcRenderer.invoke(ipcChannels.appInfo),
+    setTheme: (theme) => ipcRenderer.invoke(ipcChannels.appSetTheme, theme),
+    pathForFile: (file) => webUtils.getPathForFile(file as File)
+  },
   enrichment: {
     getSettings: () => ipcRenderer.invoke(ipcChannels.enrichmentGetSettings),
     setSettings: (settings) => ipcRenderer.invoke(ipcChannels.enrichmentSetSettings, settings),
@@ -22,6 +27,7 @@ const api: VodSearchApi = {
     test: (settings) => ipcRenderer.invoke(ipcChannels.enrichmentTest, settings)
   },
   library: {
+    importCaptions: () => ipcRenderer.invoke(ipcChannels.libraryImportCaptions),
     selectFolder: () => ipcRenderer.invoke(ipcChannels.librarySelectFolder),
     addFolder: (path, publishSharedMetadata = false) =>
       ipcRenderer.invoke(ipcChannels.libraryAddFolder, { path, publishSharedMetadata }),
@@ -37,7 +43,8 @@ const api: VodSearchApi = {
   clips: {
     getOutputFolder: () => ipcRenderer.invoke(ipcChannels.clipsGetOutputFolder),
     selectOutputFolder: () => ipcRenderer.invoke(ipcChannels.clipsSelectOutputFolder),
-    revealOutputFolder: () => ipcRenderer.invoke(ipcChannels.clipsRevealOutputFolder)
+    revealOutputFolder: () => ipcRenderer.invoke(ipcChannels.clipsRevealOutputFolder),
+    revealFile: (path: string) => ipcRenderer.invoke(ipcChannels.clipsRevealFile, path)
   },
   search: {
     query: (input: SearchRequest) => ipcRenderer.invoke(ipcChannels.searchQuery, input)
@@ -50,6 +57,8 @@ const api: VodSearchApi = {
     retry: (jobId) => ipcRenderer.invoke(ipcChannels.jobsRetry, { jobId }),
     pauseAll: () => ipcRenderer.invoke(ipcChannels.jobsPauseAll),
     resumeAll: () => ipcRenderer.invoke(ipcChannels.jobsResumeAll),
+    getProcessingState: () => ipcRenderer.invoke(ipcChannels.jobsGetProcessingState),
+    getResourceMode: () => ipcRenderer.invoke(ipcChannels.jobsGetResourceMode),
     setResourceMode: (mode: ResourceMode) => ipcRenderer.invoke(ipcChannels.jobsSetResourceMode, mode),
     getProcessingSchedule: () => ipcRenderer.invoke(ipcChannels.jobsGetProcessingSchedule),
     setProcessingSchedule: (schedule) => ipcRenderer.invoke(ipcChannels.jobsSetProcessingSchedule, schedule)
@@ -72,9 +81,12 @@ const api: VodSearchApi = {
   codex: {
     status: () => ipcRenderer.invoke(ipcChannels.codexStatus),
     install: () => ipcRenderer.invoke(ipcChannels.codexInstall),
-    login: () => ipcRenderer.invoke(ipcChannels.codexLogin)
+    login: () => ipcRenderer.invoke(ipcChannels.codexLogin),
+    cancelLogin: () => ipcRenderer.invoke(ipcChannels.codexCancelLogin)
   },
   media: {
+    thumbnailUrl: (mediaId, atMs, version) =>
+      `vod-media://thumbnail/${encodeURIComponent(mediaId)}?t=${Math.max(0, Math.round(atMs / 1000))}&v=${version}`,
     getPlaybackSource: (mediaId) => ipcRenderer.invoke(ipcChannels.mediaPlaybackSource, { mediaId }),
     getDetail: (mediaId) => ipcRenderer.invoke(ipcChannels.mediaDetail, mediaId),
     revealInExplorer: (mediaId) => ipcRenderer.invoke(ipcChannels.mediaRevealInExplorer, { mediaId }),
@@ -86,7 +98,8 @@ const api: VodSearchApi = {
     onLibraryChanged: (listener) => subscribe(ipcChannels.eventLibraryChanged, listener),
     onJobsChanged: (listener) => subscribe(ipcChannels.eventJobsChanged, listener),
     onModelsChanged: (listener) => subscribe(ipcChannels.eventModelsChanged, listener),
-    onCodexChanged: (listener) => subscribe(ipcChannels.eventCodexChanged, listener)
+    onCodexChanged: (listener) => subscribe(ipcChannels.eventCodexChanged, listener),
+    onWindowHidden: (listener) => subscribe(ipcChannels.eventWindowHidden, listener)
   }
 }
 

@@ -8,21 +8,29 @@ pnpm prepare:runtimes:win
 pnpm dev
 ```
 
-Read [the architecture guide](docs/architecture.md) before introducing a new process boundary or top-level folder.
+Read [the architecture guide](docs/architecture.md) before you add a process
+boundary or a top-level folder, and [the design system](.interface-design/system.md)
+before you change the interface.
 
 ## Working conventions
 
-- Keep `App.tsx`, main-process entry points, and indexer entry points focused on orchestration.
-- Prefer a feature folder over adding another unrelated component to a shared file.
-- Extract pure calculations from UI and process code so they can be tested without Electron.
-- Validate untrusted IPC input with the contracts package.
-- Preserve local-first behavior: media, voice patterns, and embeddings stay on the device unless a feature explicitly documents otherwise.
-- Keep migrations additive and test upgrades from an existing database.
-- Avoid barrel files inside feature folders unless several external consumers need the same public surface.
+- Keep `App.tsx` and the `index.ts` of the main and indexer processes to
+  coordination. Put the work in a file beside them.
+- Put interface code in the folder of its feature.
+- Put calculations and decisions in plain functions, so they can be tested without
+  Electron or a browser.
+- Validate IPC input with the schemas in `packages/contracts`.
+- Nothing leaves the computer unless a feature says so where people turn it on.
+  Videos, voices and search vectors never do.
+- Write errors for the person who reads them: what happened and what to do, then the
+  technical cause on the next lines.
+- Never change a released migration. Add one, and test it on an existing index.
+- Avoid barrel files inside feature folders, unless several other places need the same
+  things from one.
 
 ## Validation
 
-Run the checks that match your change, then run the complete surface before opening a pull request:
+Run the checks that match your change, and all of them before you open a pull request:
 
 ```bash
 pnpm typecheck
@@ -30,4 +38,8 @@ pnpm test
 pnpm build
 ```
 
-Windows packaging can be verified with `pnpm package:win`. Native Electron modules may need to be rebuilt when switching between Node-based tests and Electron development.
+`pnpm test <part of a path>` runs only matching test files. Tests work whether
+`better-sqlite3` was last built for Node or for Electron, so you do not have to
+rebuild it. If it is built for neither, the command tells you what to run.
+
+`pnpm package:win` builds the installer without publishing it.

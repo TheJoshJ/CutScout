@@ -1,12 +1,45 @@
 import Database from "better-sqlite3"
 import * as sqliteVec from "sqlite-vec"
 import { existsSync } from "node:fs"
-import { migrate } from "./migrations.js"
+import { dirname, join } from "node:path"
+import { findUnknownMigrations, migrate } from "./migrations.js"
 
 export interface VodDatabase {
   db: Database.Database
   vectorSearchAvailable: boolean
   close(): void
+}
+
+export interface LibraryDatabase extends VodDatabase {
+  path: string
+  /** Set when the requested index belongs to a different build and was left alone. */
+  skippedPath: string | null
+}
+
+const separateIndexName = "cutscout.db"
+
+/**
+ * Opens the library index without ever writing to one that another build
+ * migrated. In that case the original file stays exactly as it was and this
+ * build keeps its own index beside it.
+ */
+export function openLibraryDatabase(path: string): LibraryDatabase {
+  if (isReadableByThisBuild(path)) return { ...openDatabase(path), path, skippedPath: null }
+  const separatePath = join(dirname(path), separateIndexName)
+  if (!isReadableByThisBuild(separatePath)) {
+    throw new Error(`The library index at ${path} was created by a different version of CutScout. Install the latest version to open it.`)
+  }
+  return { ...openDatabase(separatePath), path: separatePath, skippedPath: path }
+}
+
+function isReadableByThisBuild(path: string): boolean {
+  if (!existsSync(path)) return true
+  const db = new Database(path, { readonly: true, fileMustExist: true })
+  try {
+    return findUnknownMigrations(db).length === 0
+  } finally {
+    db.close()
+  }
 }
 
 export function openDatabase(path: string): VodDatabase {

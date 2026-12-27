@@ -18,8 +18,24 @@ export interface LexicalHitRow {
   rank: number
 }
 
+const hitColumns = `
+  sc.id AS chunkId, sc.media_id AS mediaId, ma.display_name AS title,
+  ma.relative_path AS relativePath, ma.created_at_ms AS createdAtMs,
+  sc.start_ms AS startMs, sc.end_ms AS endMs, sc.transcript, sc.summary,
+  sc.entities_json AS entitiesJson, sc.events_json AS eventsJson,
+  sc.aliases_json AS aliasesJson, sc.search_phrases_json AS searchPhrasesJson,
+  ma.availability`
+
 export class SearchRepository {
   constructor(private readonly db: Database.Database) {}
+
+  countSemanticChunks(includeMissing: boolean, after?: number, before?: number, ids?: string[]): number {
+    const filter = mediaFilter(includeMissing, after, before, ids)
+    return this.db.prepare(`SELECT COUNT(*) FROM search_chunks sc
+      WHERE sc.embedding_version IS NOT NULL
+        AND sc.media_id IN (SELECT ma.id FROM media_assets ma WHERE ${filter.sql})`
+    ).pluck().get(...filter.parameters) as number
+  }
 
   semanticSearch(
     embedding: Float32Array,
@@ -29,64 +45,28 @@ export class SearchRepository {
     createdBeforeMs?: number,
     mediaIds?: string[]
   ): LexicalHitRow[] {
-    const after = createdAfterMs ?? null
-    const before = createdBeforeMs ?? null
-    const selectedMedia = mediaIds?.filter(Boolean) ?? []
-    const mediaCondition = selectedMedia.length > 0
-      ? `AND ma.id IN (${selectedMedia.map(() => "?").join(", ")})`
-      : ""
-    const neighborCount = selectedMedia.length > 0 ? Math.max(limit, 1_000) : limit
-    const rows = this.db.prepare(
-      `SELECT sc.id AS chunk_id, sc.media_id, ma.display_name AS title,
-              ma.relative_path, ma.created_at_ms,
-              sc.start_ms, sc.end_ms, sc.transcript, sc.summary,
-              sc.entities_json, sc.events_json, sc.aliases_json, sc.search_phrases_json,
-              ma.availability, vec.distance AS rank
+    const filter = mediaFilter(includeMissing, createdAfterMs, createdBeforeMs, mediaIds)
+    // The filter belongs inside the neighbour search. Applied afterwards, closer
+    // chunks from other videos would already have used up the limit.
+    return this.db.prepare(
+      `SELECT ${hitColumns}, vec.distance AS rank
        FROM search_chunk_vectors vec
        JOIN search_chunks sc ON sc.id = vec.chunk_id
        JOIN media_assets ma ON ma.id = sc.media_id
        WHERE vec.embedding MATCH ? AND k = ?
-         AND (? = 1 OR ma.availability = 'available')
-         AND (? IS NULL OR ma.created_at_ms >= ?)
-         AND (? IS NULL OR ma.created_at_ms < ?)
-         ${mediaCondition}
-       ORDER BY vec.distance
-       LIMIT ?`
+         AND vec.chunk_id IN (
+           SELECT id FROM search_chunks
+           WHERE media_id IN (SELECT ma.id FROM media_assets ma WHERE ${filter.sql})
+         )
+       ORDER BY vec.distance`
     ).all(
       Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength),
-      neighborCount,
-      includeMissing ? 1 : 0,
-      after,
-      after,
-      before,
-      before,
-      ...selectedMedia,
-      limit
-    ) as Array<{
-      chunk_id: number; media_id: string; title: string; relative_path: string; created_at_ms: number;
-      start_ms: number; end_ms: number;
-      transcript: string; summary: string | null; entities_json: string; events_json: string;
-      aliases_json: string; search_phrases_json: string; availability: "available" | "missing"; rank: number
-    }>
-    return rows.map((row) => ({
-      chunkId: row.chunk_id,
-      mediaId: row.media_id,
-      title: row.title,
-      relativePath: row.relative_path,
-      createdAtMs: row.created_at_ms,
-      startMs: row.start_ms,
-      endMs: row.end_ms,
-      transcript: row.transcript,
-      summary: row.summary,
-      entitiesJson: row.entities_json,
-      eventsJson: row.events_json,
-      aliasesJson: row.aliases_json,
-      searchPhrasesJson: row.search_phrases_json,
-      availability: row.availability,
-      rank: row.rank
-    }))
+      limit,
+      ...filter.parameters
+    ) as LexicalHitRow[]
   }
 
+  /** Titles are left out: every chunk of a video shares its title, so one long video could fill the results. */
   lexicalSearch(
     ftsQuery: string,
     includeMissing: boolean,
@@ -95,51 +75,39 @@ export class SearchRepository {
     createdBeforeMs?: number,
     mediaIds?: string[]
   ): LexicalHitRow[] {
-    const after = createdAfterMs ?? null
-    const before = createdBeforeMs ?? null
-    const selectedMedia = mediaIds?.filter(Boolean) ?? []
-    const mediaCondition = selectedMedia.length > 0
-      ? `AND ma.id IN (${selectedMedia.map(() => "?").join(", ")})`
-      : ""
-    const rows = this.db.prepare(
-      `SELECT sc.id AS chunk_id, sc.media_id, ma.display_name AS title,
-              ma.relative_path, ma.created_at_ms,
-              sc.start_ms, sc.end_ms, sc.transcript, sc.summary,
-              sc.entities_json, sc.events_json, sc.aliases_json, sc.search_phrases_json,
-              ma.availability, bm25(search_chunks_fts, 0.0, 3.0, 2.0, 1.5, 2.0) AS rank
+    const filter = mediaFilter(includeMissing, createdAfterMs, createdBeforeMs, mediaIds)
+    return this.db.prepare(
+      `SELECT ${hitColumns}, bm25(search_chunks_fts, 0.0, 0.0, 2.0, 1.5, 2.0) AS rank
        FROM search_chunks_fts
        JOIN search_chunks sc ON sc.id = search_chunks_fts.chunk_id
        JOIN media_assets ma ON ma.id = sc.media_id
-       WHERE search_chunks_fts MATCH ?
-         AND (? = 1 OR ma.availability = 'available')
-         AND (? IS NULL OR ma.created_at_ms >= ?)
-         AND (? IS NULL OR ma.created_at_ms < ?)
-         ${mediaCondition}
+       WHERE search_chunks_fts MATCH ? AND ${filter.sql}
        ORDER BY rank
        LIMIT ?`
-    ).all(ftsQuery, includeMissing ? 1 : 0, after, after, before, before, ...selectedMedia, limit) as Array<{
-      chunk_id: number; media_id: string; title: string; relative_path: string; created_at_ms: number;
-      start_ms: number; end_ms: number;
-      transcript: string; summary: string | null; entities_json: string; events_json: string;
-      aliases_json: string; search_phrases_json: string; availability: "available" | "missing"; rank: number
-    }>
-    return rows.map((row) => ({
-      chunkId: row.chunk_id,
-      mediaId: row.media_id,
-      title: row.title,
-      relativePath: row.relative_path,
-      createdAtMs: row.created_at_ms,
-      startMs: row.start_ms,
-      endMs: row.end_ms,
-      transcript: row.transcript,
-      summary: row.summary,
-      entitiesJson: row.entities_json,
-      eventsJson: row.events_json,
-      aliasesJson: row.aliases_json,
-      searchPhrasesJson: row.search_phrases_json,
-      availability: row.availability,
-      rank: row.rank
-    }))
+    ).all(`{transcript summary tags} : (${ftsQuery})`, ...filter.parameters, limit) as LexicalHitRow[]
   }
 }
 
+function mediaFilter(
+  includeMissing: boolean,
+  createdAfterMs?: number,
+  createdBeforeMs?: number,
+  mediaIds: string[] = []
+): { sql: string; parameters: Array<string | number> } {
+  const conditions = ["TRUE"]
+  const parameters: Array<string | number> = []
+  if (!includeMissing) conditions.push("ma.availability = 'available'")
+  if (createdAfterMs !== undefined) {
+    conditions.push("ma.created_at_ms >= ?")
+    parameters.push(createdAfterMs)
+  }
+  if (createdBeforeMs !== undefined) {
+    conditions.push("ma.created_at_ms < ?")
+    parameters.push(createdBeforeMs)
+  }
+  if (mediaIds.length > 0) {
+    conditions.push(`ma.id IN (${mediaIds.map(() => "?").join(", ")})`)
+    parameters.push(...mediaIds)
+  }
+  return { sql: conditions.join(" AND "), parameters }
+}

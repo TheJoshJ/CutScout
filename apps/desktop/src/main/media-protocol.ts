@@ -9,7 +9,8 @@ interface ByteRange {
 }
 
 export async function serveMediaFile(path: string, request: Request): Promise<Response> {
-  const metadata = await stat(path)
+  const metadata = await stat(path).catch(() => null)
+  if (!metadata) return new Response("Media unavailable", { status: 404 })
   const size = metadata.size
   const headers = new Headers({
     "Accept-Ranges": "bytes",
@@ -67,6 +68,7 @@ function mediaType(path: string): string {
     ".mp4": "video/mp4",
     ".mpeg": "video/mpeg",
     ".mpg": "video/mpeg",
+    ".ts": "video/mp2t",
     ".webm": "video/webm"
   } as Record<string, string>)[extname(path).toLowerCase()] ?? "application/octet-stream"
 }

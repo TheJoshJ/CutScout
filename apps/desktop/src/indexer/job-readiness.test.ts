@@ -7,7 +7,7 @@ const runtimes = { ffprobe: true, ffmpeg: true, whisper: true }
 
 describe("job readiness", () => {
   it("explains missing speech downloads independently of Codex", () => {
-    expect(describeBlockedJob(job, [], runtimes).blockedReason).toContain("Install Whisper")
+    expect(describeBlockedJob(job, [], runtimes).blockedReason).toContain("Speech recognition needs")
     expect(describeBlockedJob({ ...job, stage: "probe" }, [], runtimes).blockedReason).toBeUndefined()
   })
   it("distinguishes missing executables from missing models", () => {

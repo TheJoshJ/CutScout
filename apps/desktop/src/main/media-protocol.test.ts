@@ -1,5 +1,31 @@
-import { describe, expect, it } from "vitest"
-import { parseByteRange } from "./media-protocol.js"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { parseByteRange, serveMediaFile } from "./media-protocol.js"
+
+describe("serveMediaFile", () => {
+  let folder: string
+  beforeEach(async () => { folder = await mkdtemp(join(tmpdir(), "cutscout-protocol-")) })
+  afterEach(() => rm(folder, { recursive: true, force: true }))
+
+  const get = (path: string, range?: string): Promise<Response> =>
+    serveMediaFile(path, new Request("vod-media://asset/1", range ? { headers: { range } } : {}))
+
+  it("answers whole files, ranges, and ranges past the end", async () => {
+    const path = join(folder, "video.mp4")
+    await writeFile(path, "0123456789")
+    const whole = await get(path)
+    expect([whole.status, await whole.text()]).toEqual([200, "0123456789"])
+    const part = await get(path, "bytes=2-4")
+    expect([part.status, part.headers.get("content-range"), await part.text()]).toEqual([206, "bytes 2-4/10", "234"])
+    expect((await get(path, "bytes=10-")).status).toBe(416)
+  })
+
+  it("reports a video that was moved or unplugged as missing", async () => {
+    expect((await get(join(folder, "gone.mp4"))).status).toBe(404)
+  })
+})
 
 describe("parseByteRange", () => {
   it("parses open, bounded, and suffix byte ranges", () => {

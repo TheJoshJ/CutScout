@@ -1,65 +1,65 @@
-# Interface System
+# CutScout design system: grease pencil
 
-## Direction
-- A compact editorial workstation: calm, technical, and information-first.
-- Prefer persistent work areas, rows, and dividers over collections of floating cards.
-- Keep the video workspace immersive enough for review without hiding the transcript.
+Film editors marked the frame they wanted with a yellow grease pencil. CutScout does the same for recordings, and the interface follows from that: quiet graphite surfaces, and one yellow that always means "CutScout marked this".
 
-## Typography
-- Use compact 12-14px interface copy and reserve larger type for page identity only.
-- Use the mono face for timestamps, paths, counts, and processing details.
-- Keep descriptions short; disclose detail only where it helps make a decision.
+The tokens live in `apps/desktop/src/renderer/src/styles.css`. The controls live in `components/ui`. Use them before writing new ones.
 
 ## Color
-- Use matte neutral surfaces with a restrained green accent.
-- Reserve the accent for selection, playback position, healthy state, and primary actions.
-- Use red only for failures or destructive state.
 
-## Surfaces
-- Separate regions with crisp 1px dividers and subtle tonal shifts.
-- Avoid shadows and rounded containers unless elevation or grouping is meaningful.
-- Use a consistent 6-8px radius for controls and media frames.
+| Token | Use |
+| --- | --- |
+| `frame` | The window behind everything: title bar and navigation |
+| `background` | The screen |
+| `card` | Something raised off the screen: inputs, notices, panels |
+| `popover` | Menus, dialogs, toasts. Always with `shadow-float` |
+| `well` | Something sunk into the screen: empty video frames, segmented controls |
+| `hover`, `selected` | Overlays for rows and buttons |
+| `foreground`, `muted-foreground` | Text. There are only these two |
+| `border` | Dividers |
+| `input` | Outlines of controls and the track of a switch that is off. At least 3:1 against every surface |
+| `primary` | Solid ink (light) or paper (dark). The one main action on a screen |
+| `mark` | Search matches, moments, the clip range. Never decoration, never a button that marks nothing |
+| `info` | Focus rings and links |
+| `success`, `destructive` | Outcomes and irreversible actions |
+| `speaker-1` to `speaker-8` | Who is talking. Get them from `lib/speakers.ts`, never by hand |
 
-## Interaction
-- Navigation and view changes are immediate and preserve the working context.
-- Opening a video preserves its originating library or search-results state so Back returns to that exact context.
-- First-run onboarding is a short readiness checklist with one clear folder action, not a wizard or marketing page.
-- Shared-folder publishing is explicit and per source; importing compatible shared metadata is automatic.
-- Timeline and transcript timestamps always seek the video directly.
-- The transcript follows playback by highlighting the active segment and scrolling only when it leaves a comfortable reading band.
-- Transcript speaker labels are compact assignment controls; changing one labels the full detected voice cluster without interrupting playback review.
-- Search results lead with matching transcript context, show a synopsis only when it adds distinct information, and collapse equivalent search/summary markers.
-- Search results apply an adaptive confidence cutoff, group matches by video, cluster nearby moments, and disclose lower-confidence matches on request.
-- Clearing a search is an explicit return to All videos; the input clear action, Escape key, and empty submission all restore the indexed-library view.
-- Query-term highlighting is tolerant of light transcription errors but never treats short incidental substrings as matches.
-- A video opened from search keeps the query and previous/next match controls visible; it starts with search markers only and lets the user opt into topic markers.
-- Query-matching transcript rows use a secondary right-edge treatment so they remain distinct from the active playback row.
-- Opening a search result in the app remains the full-row primary action; file and external-player actions live in a compact overflow menu.
-- Timestamp-aware external playback prefers an installed seek-aware player and otherwise opens a generated 30-second clip in the system player.
-- Clip export always exposes the exact range, offers an in-player preview, and asks where to save the resulting MP4.
-- Clip creation has two explicit outcomes: export the source crop directly or carry the selected range and transcript into Short form.
-- Clip creation around a search result chooses context symmetrically before and after the current playhead; the Short-form editor owns the final cut.
-- Short-form editing is a three-part workstation: source-region selection, a dominant 9:16 output preview, and a compact caption/export inspector.
-- Short-form trimming keeps a recoverable source-context window and uses one traditional editorial ruler: the playhead rail and draggable In/Out range share an identical horizontal scale, with Set in/Set out actions directly beneath it. Preview and export use only the final selected range.
-- Source crops use normalized draggable regions, while width and height controls provide precise adjustment. Preview and export share the same cover-fit geometry so neither content nor face cam is stretched.
-- Caption styling is global and immediately visible; transcript phrase edits remain secondary and dense beneath the style controls.
-- Native video controls remain available as a reliable playback and scrubbing baseline.
-- Display titles remove file extensions, date prefixes, and source IDs; preserve the original filename or path as secondary detail and hover text.
-- Activity pairs the current queue with compact history and an adjacent Schedule view, explains each job state in plain language, shows useful timing, and exposes only the currently valid Pause or Resume action. Avoid duplicating queue totals in a separate status-summary strip.
-- Speaker review is a cross-library inbox: show transcript evidence and an exact media timestamp before assignment, then remove confirmed rows immediately.
-- Speaker-review rows keep both paths available: open the full video at the evidence timestamp or play only that detected voice turn inline. Audio previews are exclusive, bounded, and never navigate away from the inbox.
-- Source actions live in an overflow menu. Removing a source requires confirmation and removes only the local index, never the user’s media files.
-- Processing schedules live in Activity as a fourth view beside Active, History, and All. Use one compact row per pipeline phase, show whether each window is open and its next start, and explain schedule holds on queued rows.
-- Motion is brief and structural; avoid decorative movement.
+Do not add a color. Do not use Tailwind's palette colors. Text over video uses white on `black/75`.
 
-## Components
-- Buttons and fields are 32-36px tall by default.
-- Library and queue content use dense, full-width rows with predictable columns.
-- Settings use aligned labels and controls rather than self-contained cards.
-- Status badges are compact and secondary to the primary content.
+## Type
 
-## Avoid
-- Metric-card dashboards, nested cards, and oversized empty space.
-- Repeating the same metadata in multiple nearby places.
-- Tabbed media details that force the player and transcript to be viewed separately.
-- Large icon tiles, heavy shadows, and pill-shaped containers for ordinary content.
+Archivo Variable, for everything. Its width axis does the work a second typeface would: page titles are slightly wide, numbers are condensed.
+
+- `text-2xl` page title, `text-lg` section title, `text-base` group title, `text-sm` everything else, `text-xs` secondary details. Nothing is smaller than 12px.
+- Every timecode, count, size and percentage that can change or line up uses the `timecode` utility.
+- Headings use sentence case. No uppercase labels, no letter-spaced captions, no monospace.
+
+## Shape and space
+
+- Radii: 4px chips, 6px controls, 8px panels and video frames, 12px dialogs.
+- Spacing in steps of 4px. Rows are at least 32px high and controls are 32px (`default`) or 28px (`sm`).
+- Separate with space first, a divider second, a box last. Do not put a card inside a card.
+- `Page` gives every screen its width, title and scrolling. `EmptyState` covers "nothing here".
+
+## Behavior
+
+- Every action answers: a pressed state at once, a `Spinner` when it takes longer, a toast when it finishes elsewhere.
+- Run calls through `attempt("What didn’t happen", action)` from the store. It shows failures in plain words. When a whole screen depends on the result, say so there with a way to try again. Never show a failure as "nothing found".
+- A toast waits while the pointer or focus is on it, and stays longer when it has an action or an error. It sits over the side column, never over a video’s or short’s controls.
+- Menus, tooltips, dialogs and toasts go where `usePortalHost` says, or they are invisible in full screen.
+- Never disable a control without saying why nearby.
+- Ask for confirmation (`ConfirmDialog`) only when something is lost for good. Name the thing and the loss.
+- Closing something puts focus back on what opened it.
+- Everything works from the keyboard. Icon-only buttons have an `aria-label` and a `Tooltip`.
+- Motion is 100 to 200ms and only explains a change. `prefers-reduced-motion` turns it off.
+- The layout works from 900px wide. Below 1100px the navigation shows icons only.
+
+## Words
+
+- Name things the way people do: "Transcribing", "Searchable", "Needs speech recognition". Not "chunked", "embedding", "diarization", "ingestion", "job" or "asset".
+- Say what happened and what to do next: "The drive isn’t connected. Plug it in, then scan again."
+- Buttons are verbs: "Export MP4", "Name this voice".
+- Short sentences, no exclamation marks, curly quotes and apostrophes.
+
+## Signature
+
+`MomentStrip` draws a whole video as one line with a slanted yellow tick at each moment. Use it wherever moments in a video are listed. The `marked` utility gives matched words the uneven edge of a real pencil stroke.

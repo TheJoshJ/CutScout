@@ -110,5 +110,5 @@ export function validateTranscriptTopics(input: TranscriptTopicInputSegment[], o
 
 export interface TranscriptEnricher {
   readonly version: string
-  enrichTranscript(segments: TranscriptTopicInputSegment[]): Promise<TranscriptTopic[]>
+  enrichTranscript(segments: TranscriptTopicInputSegment[], signal?: AbortSignal): Promise<TranscriptTopic[]>
 }

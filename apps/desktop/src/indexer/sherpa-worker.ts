@@ -1,22 +1,23 @@
 import { diarizeWithSherpa, type SherpaOptions } from "../../../../packages/inference/src/sherpa.js"
+import type { SpeakerProcessMessage } from "./speaker-process.js"
 
-interface WorkerInput extends Omit<SherpaOptions, "signal" | "onProgress"> {}
-
-process.once("message", (message) => { void run(message as WorkerInput) })
-
-async function run(input: WorkerInput): Promise<void> {
+process.once("message", (options: SherpaOptions) => {
   try {
-    const result = await diarizeWithSherpa({
-      ...input,
-      onProgress: (progress) => process.send?.({ type: "progress", progress })
-    })
-    process.send?.({ type: "result", result })
+    finish({ type: "result", result: diarizeWithSherpa(options, (progress) => send({ type: "progress", progress })) })
   } catch (error) {
-    process.send?.({
+    console.error(error)
+    finish({
       type: "error",
-      error: error instanceof Error ? error.stack ?? error.message : String(error)
+      error: `The voices in this video could not be told apart.\n${error instanceof Error ? error.message : String(error)}`
     })
-  } finally {
-    process.disconnect?.()
   }
+})
+
+function send(message: SpeakerProcessMessage, sent?: () => void): void {
+  process.send?.(message, undefined, undefined, sent)
+}
+
+/** Disconnecting before a long result is written out would lose it. */
+function finish(message: SpeakerProcessMessage): void {
+  send(message, () => process.disconnect?.())
 }

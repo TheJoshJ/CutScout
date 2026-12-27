@@ -6,6 +6,7 @@ import type {
   MediaDetail,
   ModelInstallation,
   ProcessingSchedule,
+  ResourceMode,
   SearchHit,
   SpeakerProfile,
   SourceFolder,
@@ -48,7 +49,8 @@ const media: MediaAsset[] = sampleNames.map((displayName, index) => ({
   modifiedAtMs: now - index * 1000 * 60 * 60 * 18,
   quickFingerprint: `sample-fingerprint-${index}`,
   availability: "available",
-  highestCompletedStage: index > 6 ? "transcribed" : "ready"
+  highestCompletedStage: index > 6 ? "probed" : "ready",
+  hasAudio: true
 }))
 
 const hits: SearchHit[] = [
@@ -60,7 +62,12 @@ const hits: SearchHit[] = [
 
 const jobs: Job[] = [
   { id: "job-1", mediaId: media[7]!.id, stage: "transcribe", status: "running", priority: 10, progress: 0.68, attempts: 1, error: null, createdAtMs: now - 480_000, updatedAtMs: now - 4_000 },
-  { id: "job-2", mediaId: media[8]!.id, stage: "embed", status: "queued", priority: 5, progress: 0, attempts: 0, error: null, createdAtMs: now - 300_000, updatedAtMs: now - 300_000 }
+  { id: "job-2", mediaId: media[8]!.id, stage: "embed", status: "queued", priority: 5, progress: 0, attempts: 0, error: null, createdAtMs: now - 300_000, updatedAtMs: now - 300_000 },
+  ...media.slice(0, 7).flatMap((item, index) => (["probe", "transcribe", "embed", "diarize"] as const).map((stage): Job => ({
+    id: `job-${item.id}-${stage}`, mediaId: item.id, stage, status: "succeeded", priority: 0, progress: 1, attempts: 1, error: null,
+    createdAtMs: now - (index + 2) * 3_600_000, updatedAtMs: now - (index + 1) * 3_600_000
+  }))),
+  { id: "job-failed", mediaId: media[6]!.id, stage: "enrich", status: "failed", priority: 0, progress: 0, attempts: 1, error: "OpenCode topic analysis failed (UnknownError). Check the selected model and its connection in OpenCode, then retry.", createdAtMs: now - 7_200_000, updatedAtMs: now - 3_600_000 }
 ]
 
 const models: ModelInstallation[] = [
@@ -86,7 +93,7 @@ const stats: LibraryStats = {
   searchableChunks: 2_184,
   queuedJobs: 1,
   runningJobs: 1,
-  failedJobs: 0
+  failedJobs: 1
 }
 
 let speakerProfiles: SpeakerProfile[] = [
@@ -101,8 +108,16 @@ let processingSchedule: ProcessingSchedule = {
   summarization: { enabled: false, startMinute: 22 * 60, endMinute: 7 * 60 }
 }
 
+let paused = false
+let resourceMode: ResourceMode = "normal"
+
 export function createDevMockApi(): VodSearchApi {
   return {
+    app: {
+      info: async () => ({ version: "0.0.0-dev", indexPath: "D:\\Index\\vod-search.db", skippedIndexPath: null }),
+      setTheme: async () => undefined,
+      pathForFile: () => ""
+    },
     enrichment: {
       getSettings: async () => ({ provider: "off", model: "", reasoningEffort: "low" }),
       setSettings: async (settings) => settings,
@@ -119,13 +134,15 @@ export function createDevMockApi(): VodSearchApi {
       stats: async () => stats,
       setFolderSharing: async (_folderId, publishSharedMetadata) => ({ ...sourceFolder, publishSharedMetadata }),
       rescanFolder: async () => undefined,
+      importCaptions: async () => 0,
       revealFolder: async () => undefined,
       removeFolder: async () => undefined
     },
     clips: {
       getOutputFolder: async () => "D:\\CutScout Clips",
       selectOutputFolder: async () => "D:\\CutScout Clips",
-      revealOutputFolder: async () => undefined
+      revealOutputFolder: async () => undefined,
+      revealFile: async () => undefined
     },
     search: {
       query: async () => ({ hits, elapsedMs: 38, indexedChunkCount: stats.searchableChunks })
@@ -135,10 +152,12 @@ export function createDevMockApi(): VodSearchApi {
     },
     jobs: {
       list: async () => jobs,
-      retry: async () => undefined,
-      pauseAll: async () => undefined,
-      resumeAll: async () => undefined,
-      setResourceMode: async () => undefined,
+      retry: async (jobId) => { Object.assign(jobs.find((job) => job.id === jobId) ?? {}, { status: "queued", error: null, updatedAtMs: Date.now() }) },
+      pauseAll: async () => { paused = true },
+      resumeAll: async () => { paused = false },
+      getProcessingState: async () => ({ paused, reason: paused ? "manual" : null }),
+      getResourceMode: async () => resourceMode,
+      setResourceMode: async (mode) => { resourceMode = mode },
       getProcessingSchedule: async () => processingSchedule,
       setProcessingSchedule: async (schedule) => {
         processingSchedule = schedule
@@ -186,9 +205,11 @@ export function createDevMockApi(): VodSearchApi {
     codex: {
       status: async () => codex,
       install: async () => codex,
-      login: async () => codex
+      login: async () => codex,
+      cancelLogin: async () => undefined
     },
     media: {
+      thumbnailUrl: (mediaId, atMs) => placeholderFrame(mediaId, atMs),
       getPlaybackSource: async () => ({ url: "", available: false }),
       getDetail: async (mediaId) => detailFor(media.find((item) => item.id === mediaId) ?? media[0]!),
       revealInExplorer: async () => undefined,
@@ -200,9 +221,16 @@ export function createDevMockApi(): VodSearchApi {
       onLibraryChanged: () => () => undefined,
       onJobsChanged: () => () => undefined,
       onModelsChanged: () => () => undefined,
-      onCodexChanged: () => () => undefined
+      onCodexChanged: () => () => undefined,
+      onWindowHidden: () => () => undefined
     }
   }
+}
+
+/** A flat tinted frame, so layouts can be judged without real video. */
+function placeholderFrame(mediaId: string, atMs: number): string {
+  const hue = ([...mediaId].reduce((total, character) => total + character.charCodeAt(0), 0) * 47 + Math.round(atMs / 60_000) * 9) % 360
+  return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="480" height="270" viewBox="0 0 16 9"><rect width="16" height="9" fill="hsl(${hue} 25% 32%)"/><circle cx="11" cy="4" r="2.4" fill="hsl(${hue} 30% 48%)"/></svg>`)}`
 }
 
 function createHit(item: MediaAsset, startMs: number, endMs: number, summary: string, entities: string[]): SearchHit {

@@ -1,10 +1,11 @@
-import { execFile, spawn } from "node:child_process"
+import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { access, mkdir, stat } from "node:fs/promises"
-import { join } from "node:path"
-import { promisify } from "node:util"
+import { extname, join } from "node:path"
+import { exportSafely, removeOldFiles } from "./export-file.js"
+import { ffmpegPath, runFfmpeg } from "./ffmpeg.js"
 
-const execFileAsync = promisify(execFile)
+const clipsInProgress = new Map<string, Promise<void>>()
 
 export interface ExternalOpenResult {
   mode: "timestamp-player" | "generated-clip"
@@ -17,22 +18,13 @@ export async function exportMediaClip(input: {
   startMs: number
   endMs: number
   resourcesPath: string
-  environment?: NodeJS.ProcessEnv
-  execute?: (executablePath: string, args: string[]) => Promise<unknown>
+  execute?: (executablePath: string, args: string[]) => Promise<void>
 }): Promise<void> {
-  const environment = input.environment ?? process.env
-  const ffmpegPath = environment.VOD_SEARCH_FFMPEG_PATH ?? join(
-    input.resourcesPath,
-    "runtime",
-    "windows",
-    "ffmpeg",
-    "bin",
-    "ffmpeg.exe"
-  )
-  await access(ffmpegPath)
-  const args = buildTimestampClipArguments(input.sourcePath, input.outputPath, input.startMs, input.endMs - input.startMs)
-  if (input.execute) await input.execute(ffmpegPath, args)
-  else await execFileAsync(ffmpegPath, args, { windowsHide: true, maxBuffer: 4 * 1024 * 1024 })
+  const execute = input.execute ?? runFfmpeg
+  await exportSafely(input.sourcePath, input.outputPath, (temporaryPath) => execute(
+    ffmpegPath(input.resourcesPath),
+    buildTimestampClipArguments(input.sourcePath, temporaryPath, input.startMs, input.endMs - input.startMs)
+  ))
 }
 
 interface TimestampPlayer {
@@ -48,25 +40,17 @@ export async function openMediaAtTimestamp(input: {
   resourcesPath: string
   temporaryPath: string
   environment?: NodeJS.ProcessEnv
-  openPath: (path: string) => Promise<string>
+  openPath: (path: string) => Promise<void>
+  execute?: (executablePath: string, args: string[]) => Promise<void>
 }): Promise<ExternalOpenResult> {
-  const environment = input.environment ?? process.env
-  const player = await findTimestampPlayer(environment)
+  const player = await findTimestampPlayer(input.environment ?? process.env)
   if (player) {
     await spawnDetached(player.path, player.args(input.sourcePath, input.startMs))
     return { mode: "timestamp-player", playerName: player.name }
   }
 
-  const ffmpegPath = environment.VOD_SEARCH_FFMPEG_PATH ?? join(
-    input.resourcesPath,
-    "runtime",
-    "windows",
-    "ffmpeg",
-    "bin",
-    "ffmpeg.exe"
-  )
-  await access(ffmpegPath)
-  const clipDirectory = join(input.temporaryPath, "CutScout", "clips")
+  await removeOldTemporaryClips(input.temporaryPath)
+  const clipDirectory = temporaryClipDirectory(input.temporaryPath)
   await mkdir(clipDirectory, { recursive: true })
   const sourceStats = await stat(input.sourcePath)
   const cacheKey = createHash("sha256")
@@ -74,33 +58,47 @@ export async function openMediaAtTimestamp(input: {
     .digest("hex")
     .slice(0, 16)
   const clipPath = join(clipDirectory, `${cacheKey}.mp4`)
-
-  try {
-    await access(clipPath)
-  } catch {
-    await execFileAsync(ffmpegPath, buildTimestampClipArguments(input.sourcePath, clipPath, input.startMs), {
-      windowsHide: true,
-      maxBuffer: 4 * 1024 * 1024
-    })
+  if (!await access(clipPath).then(() => true, () => false)) {
+    const task = clipsInProgress.get(clipPath)
+      ?? exportMediaClip({ ...input, outputPath: clipPath, endMs: input.startMs + 30_000 })
+        .finally(() => clipsInProgress.delete(clipPath))
+    clipsInProgress.set(clipPath, task)
+    await task
   }
-
-  const openError = await input.openPath(clipPath)
-  if (openError) throw new Error(openError)
+  await input.openPath(clipPath)
   return { mode: "generated-clip", playerName: null }
 }
+
+/** Clips made for players that cannot start at a timestamp are only needed while they play. */
+export async function removeOldTemporaryClips(temporaryPath: string): Promise<void> {
+  await removeOldFiles(temporaryClipDirectory(temporaryPath))
+}
+
+function temporaryClipDirectory(temporaryPath: string): string {
+  return join(temporaryPath, "CutScout", "clips")
+}
+
+/**
+ * Seconds decoded before the clip and thrown away. In a .ts file FFmpeg lands
+ * between keyframes, and shows nothing until the next one.
+ */
+const leadInMs = 12_000
 
 export function buildTimestampClipArguments(
   sourcePath: string,
   outputPath: string,
   startMs: number,
-  durationMs = 30_000
+  durationMs: number
 ): string[] {
+  const leadMs = extname(sourcePath).toLowerCase() === ".ts" ? Math.min(leadInMs, startMs) : 0
   return [
     "-hide_banner",
     "-loglevel", "error",
     "-y",
-    "-ss", (startMs / 1000).toFixed(3),
+    "-abort_on", "empty_output",
+    "-ss", ((startMs - leadMs) / 1000).toFixed(3),
     "-i", sourcePath,
+    ...(leadMs > 0 ? ["-ss", (leadMs / 1000).toFixed(3)] : []),
     "-t", (durationMs / 1000).toFixed(3),
     "-map", "0:v:0?",
     "-map", "0:a:0?",

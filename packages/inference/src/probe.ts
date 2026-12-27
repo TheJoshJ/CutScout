@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { runProcess } from "./process.js"
+import { explainError, runProcess } from "./process.js"
 
 const ffprobeSchema = z.object({
   format: z.object({
@@ -22,11 +22,22 @@ export interface MediaProbeResult {
   subtitles: Array<{ streamIndex: number; language: string | null; title: string | null }>
 }
 
+/** A file on a sleeping network drive can take a while; one that takes longer than this never answers. */
+const probeTimeoutMs = 5 * 60_000
+
 export async function probeMedia(
   ffprobePath: string,
   mediaPath: string,
-  signal?: AbortSignal
+  signal: AbortSignal
 ): Promise<MediaProbeResult> {
+  try {
+    return await readMediaInfo(ffprobePath, mediaPath, AbortSignal.any([signal, AbortSignal.timeout(probeTimeoutMs)]))
+  } catch (error) {
+    throw explainError("This video could not be read. The file may be damaged, or still being recorded or copied.", error)
+  }
+}
+
+async function readMediaInfo(ffprobePath: string, mediaPath: string, signal: AbortSignal): Promise<MediaProbeResult> {
   const result = await runProcess(ffprobePath, [
     "-v", "error",
     "-show_format",

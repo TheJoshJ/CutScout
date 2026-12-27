@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { spawn, type ChildProcess } from "node:child_process"
 import { access, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, isAbsolute, join, resolve } from "node:path"
@@ -22,6 +22,7 @@ type ActiveState = "installing" | "updating" | "signing-in"
 export class CodexManager {
   private activeState: ActiveState | null = null
   private lastError: string | null = null
+  private signIn: AbortController | null = null
 
   constructor(
     readonly installDirectory: string,
@@ -54,15 +55,18 @@ export class CodexManager {
     if (process.platform !== "win32") {
       throw new Error("Automatic Codex installation is currently available on Windows only")
     }
-    this.assertIdle()
-    const current = await this.probe()
-    this.activeState = current.installed ? "updating" : "installing"
-    this.lastError = null
-    this.onChanged()
-
-    const temporaryPath = await mkdtemp(join(tmpdir(), "vod-search-codex-install-"))
+    this.begin("installing")
+    let temporaryPath: string | null = null
     try {
-      const response = await fetch(installerUrl, { redirect: "follow" })
+      if ((await this.probe()).installed) {
+        this.activeState = "updating"
+        this.onChanged()
+      }
+      temporaryPath = await mkdtemp(join(tmpdir(), "vod-search-codex-install-"))
+      const response = await fetch(installerUrl, { redirect: "follow", signal: AbortSignal.timeout(60_000) }).catch((error: unknown) => {
+        console.error("The Codex installer could not be downloaded:", error)
+        throw new Error("The Codex installer could not be downloaded. Check your internet connection and try again.")
+      })
       if (!response.ok) throw new Error(`Codex installer download failed with HTTP ${response.status}`)
       const script = await response.text()
       if (!script.includes("CODEX_INSTALL_DIR") || !script.includes("Test-ArchiveDigest")) {
@@ -84,31 +88,33 @@ export class CodexManager {
       if (result.exitCode !== 0) throw commandError("Codex installation", result)
       this.activeState = null
       this.onChanged()
-      return this.status()
+      return await this.status()
     } catch (error) {
-      this.activeState = null
-      this.lastError = error instanceof Error ? error.message : String(error)
-      this.onChanged()
+      this.fail(error)
       throw error
     } finally {
-      await rm(temporaryPath, { recursive: true, force: true })
+      if (temporaryPath) await rm(temporaryPath, { recursive: true, force: true }).catch(() => undefined)
     }
   }
 
   async login(): Promise<CodexStatus> {
-    this.assertIdle()
-    const command = await this.resolveCommand()
-    if (!command) throw new Error("Install Codex before signing in")
-    this.activeState = "signing-in"
-    this.lastError = null
-    this.onChanged()
+    this.begin("signing-in")
+    const signIn = this.signIn = new AbortController()
     try {
+      const command = await this.resolveCommand()
+      if (!command) throw new Error("Install Codex before signing in")
       const result = await runCommand(
         command.executablePath,
         [...command.prefixArgs, "login"],
         process.env,
-        10 * 60_000
+        10 * 60_000,
+        signIn.signal
       )
+      if (signIn.signal.aborted) {
+        this.activeState = null
+        this.onChanged()
+        return await this.status()
+      }
       if (result.exitCode !== 0) throw commandError("Codex sign-in", result)
       this.activeState = null
       const next = await this.probe()
@@ -116,15 +122,29 @@ export class CodexManager {
       this.onChanged()
       return { ...next, state: "ready", error: null }
     } catch (error) {
-      this.activeState = null
-      this.lastError = error instanceof Error ? error.message : String(error)
-      this.onChanged()
+      this.fail(error)
       throw error
+    } finally {
+      this.signIn = null
     }
   }
 
-  private assertIdle(): void {
+  /** People close the browser tab, and Codex would wait minutes for an answer. */
+  cancelLogin(): void {
+    this.signIn?.abort()
+  }
+
+  private begin(state: ActiveState): void {
     if (this.activeState) throw new Error(`Codex is already ${this.activeState.replace("-", " ")}`)
+    this.activeState = state
+    this.lastError = null
+    this.onChanged()
+  }
+
+  private fail(error: unknown): void {
+    this.activeState = null
+    this.lastError = error instanceof Error ? error.message : String(error)
+    this.onChanged()
   }
 
   private async probe(): Promise<Omit<CodexStatus, "state" | "error">> {
@@ -223,7 +243,8 @@ function runCommand(
   executable: string,
   args: string[],
   env: NodeJS.ProcessEnv,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<CommandResult> {
   return new Promise((resolveCommand) => {
     let child: ReturnType<typeof spawn>
@@ -242,7 +263,7 @@ function runCommand(
       return
     }
     if (!child.stdout || !child.stderr) {
-      child.kill()
+      stopProcessTree(child)
       resolveCommand({ stdout: "", stderr: "The Codex process did not expose output streams", exitCode: -1 })
       return
     }
@@ -253,12 +274,19 @@ function runCommand(
       if (settled) return
       settled = true
       clearTimeout(timer)
+      signal?.removeEventListener("abort", cancel)
       resolveCommand(result)
     }
+    const cancel = (): void => {
+      stopProcessTree(child)
+      finish({ stdout, stderr: `${stderr}\nCancelled.`, exitCode: -1 })
+    }
+    signal?.addEventListener("abort", cancel)
     const timer = setTimeout(() => {
-      child.kill("SIGTERM")
+      stopProcessTree(child)
       finish({ stdout, stderr: `${stderr}\nCommand timed out after ${Math.round(timeoutMs / 1000)} seconds.`, exitCode: -1 })
     }, timeoutMs)
+    if (signal?.aborted) cancel()
     child.stdout.setEncoding("utf8")
     child.stderr.setEncoding("utf8")
     child.stdout.on("data", (chunk: string) => { stdout = `${stdout}${chunk}`.slice(-20_000) })
@@ -266,6 +294,13 @@ function runCommand(
     child.once("error", (error) => finish({ stdout, stderr: error.message, exitCode: -1 }))
     child.once("close", (exitCode) => finish({ stdout, stderr, exitCode: exitCode ?? -1 }))
   })
+}
+
+/** An npm install of Codex runs through Node, and stopping only Node would leave Codex running. */
+function stopProcessTree(child: ChildProcess): void {
+  if (process.platform !== "win32" || child.pid === undefined) { child.kill(); return }
+  spawn("taskkill.exe", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" })
+    .once("error", () => child.kill())
 }
 
 function commandError(action: string, result: CommandResult): Error {

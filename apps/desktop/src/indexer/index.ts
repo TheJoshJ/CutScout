@@ -1,16 +1,17 @@
-import { availableParallelism } from "node:os"
-import { dirname, extname, join, resolve } from "node:path"
-import { access, mkdir, realpath } from "node:fs/promises"
-import { fork } from "node:child_process"
-import { openDatabase, Repository } from "@vod-search/database"
+import { dirname, join } from "node:path"
+import { mkdir } from "node:fs/promises"
+import { countLegacyCaptions, importLegacyCaptions, openLibraryDatabase, Repository } from "@vod-search/database"
 import {
   addFolderRequestSchema,
+  captionLibraryId,
   enrichmentSettingsSchema,
   type EnrichmentSettings,
   isJobStageAllowed,
-  isProcessingWindowOpen,
+  type JobStage,
   listMediaRequestSchema,
   processingScheduleSchema,
+  type ProcessingState,
+  processingStateSchema,
   resourceModeSchema,
   retryJobRequestSchema,
   searchRequestSchema,
@@ -19,33 +20,31 @@ import {
   speakerAssignProfileRequestSchema,
   speakerCreateProfileRequestSchema,
   speakerRenameProfileRequestSchema,
-  type SpeakerAnalysis,
-  type ProcessingSchedule,
-  type TranscriptSegment,
-  type TranscriptTopic
+  type SpeakerAnalysis
 } from "@vod-search/contracts"
-import { chunkTranscript, parseSubtitle, SearchService } from "@vod-search/search"
+import { chunkTranscript, SearchService } from "@vod-search/search"
 import {
   BGE_EMBEDDING_VERSION,
   BgeEmbedder,
-  buildSemanticPassage,
+  canOfferCuda,
   CodexEnricher,
+  defaultModelPackages,
   OpenCodeConnection,
   type TranscriptEnricher,
-  extractEmbeddedSubtitle,
   ModelManager,
+  pathExists,
   SHERPA_ENGINE_VERSION,
   SherpaManager,
-  getSherpaNativeLibraryPath,
-  type SherpaOptions,
-  type SherpaResult,
-  probeMedia,
-  transcribeWithWhisper
+  whisperCuda
 } from "@vod-search/inference"
-import { isPathWithin, scanSourceFolder } from "./scanner.js"
-import { publishSharedMetadata } from "./shared-metadata.js"
 import { describeBlockedJob } from "./job-readiness.js"
-import { watch, type FSWatcher } from "chokidar"
+import { detectVideoSpeakers, embedVideo, probeVideo, summarizeVideo, transcribeVideo } from "./job-runners.js"
+import { LibraryFolders } from "./library-folders.js"
+import { canonicalizePath, isPathWithin } from "./scanner.js"
+import { JobScheduler, type JobRunners } from "./scheduler.js"
+import { publishSharedMetadata } from "./shared-metadata.js"
+import { useTemporaryFolder } from "./temporary-files.js"
+import { threadCounts } from "./thread-counts.js"
 
 interface RpcRequest {
   type: "request"
@@ -57,19 +56,26 @@ interface RpcRequest {
 const databasePath = process.env.VOD_SEARCH_DB_PATH
 if (!databasePath) throw new Error("VOD_SEARCH_DB_PATH is required")
 await mkdir(dirname(databasePath), { recursive: true })
-const database = openDatabase(databasePath)
+const database = openLibraryDatabase(databasePath)
 const repository = new Repository(database.db)
 repository.getEnrichmentSettings()
 const search = new SearchService(repository)
 const modelsPathFromEnvironment = process.env.VOD_SEARCH_MODELS_PATH
 if (!modelsPathFromEnvironment) throw new Error("VOD_SEARCH_MODELS_PATH is required")
 const modelsPath: string = modelsPathFromEnvironment
-const models = new ModelManager(modelsPath, undefined, notifyModelsChanged)
+const packages = await canOfferCuda() ? [...defaultModelPackages, whisperCuda] : defaultModelPackages
+const models = new ModelManager(modelsPath, packages, notifyModelsChanged)
+let cudaUnavailable = false
 const resourcesPath = process.env.VOD_SEARCH_RESOURCES_PATH
 if (!resourcesPath) throw new Error("VOD_SEARCH_RESOURCES_PATH is required")
 const sherpa = new SherpaManager(resourcesPath)
+const workPath = join(dirname(modelsPath), "work")
+await useTemporaryFolder(workPath)
 repository.recoverRunningJobs()
+repository.repairEmbeddingCoverage()
 repository.cancelTranscriptionsBlockedByFailedProbe()
+// The main process pauses again right away when the computer is still on battery.
+if (repository.getProcessingState().reason === "battery") repository.setProcessingState({ paused: false, reason: null })
 let embedder: BgeEmbedder | null = null
 let embedderStarting: Promise<BgeEmbedder | null> | null = null
 const openCode = new OpenCodeConnection(join(dirname(modelsPath), "opencode-workspace"))
@@ -78,27 +84,32 @@ let enricherStarting = false
 let enrichmentSetupError: string | null = null
 let enrichmentGeneration = 0
 let nextEnricherAttemptAt = 0
-let schedulerRunning = false
-
-const activeScans = new Map<string, Promise<void>>()
-const folderWatchers = new Map<string, FSWatcher>()
-const rescanTimers = new Map<string, NodeJS.Timeout>()
-const rescanRequested = new Set<string>()
-
-process.parentPort.on("message", (event) => {
-  if (event.data?.type === "shutdown") {
-    openCode.close()
-    process.exit(0)
+const scheduler = new JobScheduler(repository, findRunners, { libraryChanged: notifyLibraryChanged, jobsChanged: notifyJobsChanged })
+const folders = new LibraryFolders(repository, {
+  libraryChanged: notifyLibraryChanged,
+  jobsChanged() {
+    notifyJobsChanged()
+    void scheduler.tick()
   }
-  const message = event.data as RpcRequest
-  if (message.type !== "request") return
-  void handleRequest(message)
 })
 
-process.parentPort.postMessage({ type: "event", name: "ready" })
-for (const folder of repository.listSourceFolders()) {
-  ensureFolderWatcher(folder.id, folder.path)
-  startFolderScan(folder.id, folder.path)
+process.parentPort.on("message", (event) => {
+  const message = event.data as RpcRequest | { type: "shutdown" }
+  if (message.type === "shutdown") void shutDown()
+  else if (message.type === "request") void handleRequest(message)
+})
+
+process.parentPort.postMessage({ type: "event", name: "ready", payload: {
+  path: database.path, skippedPath: database.skippedPath, legacyCaptions: countLegacyCaptions(database.skippedPath)
+} })
+void folders.start()
+setInterval(() => { void scheduler.tick() }, 750).unref()
+
+/** The main process waits two seconds, which is enough to stop a program and delete its audio. */
+async function shutDown(): Promise<void> {
+  setTimeout(() => process.exit(0), 1_500)
+  await scheduler.stop()
+  process.exit(0)
 }
 
 async function handleRequest(request: RpcRequest): Promise<void> {
@@ -140,48 +151,35 @@ async function dispatch(method: string, payload: unknown): Promise<unknown> {
     }
     case "library:add-folder": {
       const input = addFolderRequestSchema.parse(payload)
-      const canonicalPath = await realpath(input.path).catch(() => resolve(input.path))
-      const clipOutputFolder = repository.getClipOutputFolder()
-      if (clipOutputFolder && isPathWithin(canonicalPath, clipOutputFolder)) {
-        throw new Error("The clip output folder cannot also be added as an indexed source")
-      }
-      const folder = repository.addSourceFolder(input.path, canonicalPath, input.publishSharedMetadata)
-      ensureFolderWatcher(folder.id, folder.path)
-      startFolderScan(folder.id, folder.path)
-      return folder
+      return folders.add(input.path, input.publishSharedMetadata)
+    }
+    case "library:import-captions": {
+      if (!database.skippedPath) throw new Error("No older caption library was found.")
+      const count = importLegacyCaptions(database.skippedPath, database.db, chunkTranscript)
+      notifyLibraryChanged()
+      void scheduler.tick()
+      return count
     }
     case "library:list-folders": return repository.listSourceFolders()
     case "library:get-folder": return repository.getSourceFolder(String(payload))
     case "library:set-folder-sharing": {
       const input = setFolderSharingRequestSchema.parse(payload)
       repository.setSourceFolderSharing(input.folderId, input.publishSharedMetadata)
-      const folder = repository.getSourceFolder(input.folderId)
       if (input.publishSharedMetadata) await publishSourceFolder(input.folderId)
-      startFolderScan(folder.id, folder.path)
-      notifyLibraryChanged()
+      await folders.rescan(input.folderId)
       return repository.getSourceFolder(input.folderId)
     }
     case "library:list-media": return repository.listMedia(listMediaRequestSchema.parse(payload))
-    case "library:stats": return repository.getStats()
-    case "library:rescan": {
-      const id = String(payload)
-      const folder = repository.getSourceFolder(id)
-      startFolderScan(id, folder.path, true)
-      return undefined
-    }
+    case "library:stats": return { ...repository.getStats(), meaning: repository.meaningCoverage(BGE_EMBEDDING_VERSION) }
+    case "library:rescan": await folders.rescan(String(payload)); return undefined
     case "library:remove-folder": {
       const id = String(payload)
-      repository.getSourceFolder(id)
-      rescanRequested.delete(id)
-      const timer = rescanTimers.get(id)
-      if (timer) clearTimeout(timer)
-      rescanTimers.delete(id)
-      const watcher = folderWatchers.get(id)
-      if (watcher) await watcher.close()
-      folderWatchers.delete(id)
-      const activeScan = activeScans.get(id)
-      if (activeScan) await activeScan
+      if (id !== captionLibraryId) await folders.close(id)
       repository.removeSourceFolder(id)
+      // Another source can still cover the video, in which case its job goes on.
+      await Promise.all(scheduler.runningMediaIds
+        .filter((mediaId) => !repository.hasMedia(mediaId))
+        .map((mediaId) => scheduler.stopJob(mediaId)))
       notifyLibraryChanged()
       notifyJobsChanged()
       return undefined
@@ -189,48 +187,66 @@ async function dispatch(method: string, payload: unknown): Promise<unknown> {
     case "clips:get-output-folder": return repository.getClipOutputFolder()
     case "clips:set-output-folder": {
       const input = setClipOutputFolderRequestSchema.parse(payload)
-      const canonicalPath = await realpath(input.path).catch(() => resolve(input.path))
+      const canonicalPath = await canonicalizePath(input.path)
       for (const folder of repository.listSourceFolders()) {
-        const sourcePath = await realpath(folder.path).catch(() => resolve(folder.path))
-        if (isPathWithin(sourcePath, canonicalPath)) {
-          throw new Error("Choose a clip folder inside an indexed source, not a folder that contains the entire source")
+        if (folder.id === captionLibraryId) continue
+        if (isPathWithin(await canonicalizePath(folder.path), canonicalPath)) {
+          throw new Error(`${input.path} contains your source ${folder.path}. Choose a folder that holds only clips.`)
         }
       }
       const savedPath = repository.setClipOutputFolder(canonicalPath)
-      for (const folder of repository.listSourceFolders()) startFolderScan(folder.id, folder.path, true)
+      folders.rescanAll()
       return savedPath
     }
     case "search:query": {
       const input = searchRequestSchema.parse(payload)
       let queryEmbedding: Float32Array | undefined
       try {
-        const activeEmbedder = input.mode === "keyword" ? null : await getEmbedder()
+        if (!database.vectorSearchAvailable && input.mode === "semantic") throw new Error("The meaning index is unavailable. Exact words still works.")
+        const activeEmbedder = input.mode === "keyword" || !database.vectorSearchAvailable ? null : await getEmbedder()
         queryEmbedding = activeEmbedder ? await activeEmbedder.embedQuery(input.query) : undefined
       } catch (error) {
         if (input.mode === "semantic") throw error
         console.warn("Meaning search is unavailable; using keyword search.", error)
       }
-      return search.search(input, queryEmbedding)
+      return queryEmbedding && embedder ? search.searchMoments(input, queryEmbedding, embedder) : search.search(input)
     }
     case "jobs:list": {
       const [installations, ffprobe, ffmpeg, whisper] = await Promise.all([
         models.list(), findRuntimeExecutable("ffprobe"), findRuntimeExecutable("ffmpeg"), findRuntimeExecutable("whisper-cli")
       ])
-      return repository.listJobs().map((job) => describeBlockedJob(job, installations, {
+      // Activity counts videos from this list. A video has about four jobs, so a smaller limit hides most of a large library.
+      return repository.listJobs(5_000).map((job) => describeBlockedJob(job, installations, {
         ffprobe: Boolean(ffprobe), ffmpeg: Boolean(ffmpeg), whisper: Boolean(whisper)
       }))
     }
-    case "jobs:retry": repository.retryJob(retryJobRequestSchema.parse({ jobId: payload }).jobId); notifyJobsChanged(); return undefined
-    case "jobs:pause-all": repository.pauseAllJobs(); notifyJobsChanged(); return undefined
-    case "jobs:resume-all": repository.resumeAllJobs(); notifyJobsChanged(); return undefined
+    case "jobs:retry": {
+      repository.retryJob(retryJobRequestSchema.parse({ jobId: payload }).jobId)
+      notifyJobsChanged()
+      void scheduler.tick()
+      return undefined
+    }
+    case "jobs:pause-all": {
+      const reason = processingStateSchema.shape.reason.parse(payload)
+      // Unplugging the charger must not turn a pause someone chose into one that ends by itself.
+      if (reason === "manual" || !repository.getProcessingState().paused) setProcessingState({ paused: true, reason })
+      return undefined
+    }
+    case "jobs:resume-all": setProcessingState({ paused: false, reason: null }); return undefined
+    case "jobs:get-processing-state": return repository.getProcessingState()
+    case "jobs:get-resource-mode": return repository.getResourceMode()
     case "jobs:set-resource-mode": repository.setResourceMode(resourceModeSchema.parse(payload)); return undefined
     case "jobs:get-processing-schedule": return repository.getProcessingSchedule()
     case "jobs:set-processing-schedule": {
       const schedule = repository.setProcessingSchedule(processingScheduleSchema.parse(payload))
+      folders.startScheduledScans()
       notifyJobsChanged()
       return schedule
     }
-    case "models:list": return models.list()
+    case "models:list": return (await models.list()).map((model) =>
+      cudaUnavailable && model.modelId === whisperCuda.id && model.status === "installed"
+        ? { ...model, error: "NVIDIA acceleration couldn’t start. Using the CPU until you restart CutScout." }
+        : model)
     case "models:download": await models.install(String(payload)); return undefined
     case "models:cancel-download": models.cancel(String(payload)); return undefined
     case "speakers:status": return sherpa.status()
@@ -260,6 +276,10 @@ async function dispatch(method: string, payload: unknown): Promise<unknown> {
       return undefined
     }
     case "media:path": return repository.getMediaPath(String(payload))
+    case "media:file": {
+      const path = repository.getMediaPath(String(payload))
+      return path === null ? null : { path, version: repository.getMedia(String(payload)).quickFingerprint }
+    }
     case "media:detail": {
       const mediaId = String(payload)
       return {
@@ -287,122 +307,92 @@ function notifyModelsChanged(): void {
   process.parentPort.postMessage({ type: "event", name: "models-changed" })
 }
 
-function createThrottledNotification(callback: () => void, intervalMs: number): () => void {
-  let lastRunAt = 0
-  return () => {
-    const now = Date.now()
-    if (now - lastRunAt < intervalMs) return
-    lastRunAt = now
-    callback()
-  }
+function setProcessingState(state: ProcessingState): void {
+  repository.setProcessingState(state)
+  notifyJobsChanged()
+  void scheduler.tick()
 }
 
 process.on("exit", () => {
   openCode.close()
   database.close()
-  for (const timer of rescanTimers.values()) clearTimeout(timer)
-  for (const watcher of folderWatchers.values()) void watcher.close()
 })
 
-setInterval(() => { void runSchedulerTick() }, 750).unref()
+/** Brings the queue in line with what is installed, and returns the stages that can run now. */
+async function findRunners(): Promise<JobRunners> {
+  const [installations, ffprobePath, ffmpegPath, whisperPath] = await Promise.all([
+    models.list(), findRuntimeExecutable("ffprobe"), findRuntimeExecutable("ffmpeg"), findRuntimeExecutable("whisper-cli")
+  ])
+  const isInstalled = (modelId: string): boolean =>
+    installations.some((model) => model.modelId === modelId && model.status === "installed")
+  const speakerRuntime = ffmpegPath ? await sherpa.runtime() : null
+  // Account/CLI discovery must never hold up local ingestion or search.
+  void refreshEnricher()
+  const activeEnricher = enricher
 
-async function runSchedulerTick(): Promise<void> {
-  if (schedulerRunning) return
-  schedulerRunning = true
-  try {
-    const processingSchedule = repository.getProcessingSchedule()
-    drainScheduledScans(processingSchedule)
-    const installations = await models.list()
-    const ffprobePath = await findRuntimeExecutable("ffprobe")
-    const ffmpegPath = await findRuntimeExecutable("ffmpeg")
-    const transcriptionRuntime = await getTranscriptionRuntime(installations, ffmpegPath)
-    const diarizationRuntime = ffmpegPath ? await sherpa.runtime() : null
-    const hasEmbeddingModel = installations.some((model) =>
-      model.modelId === "bge-small-en-v1.5" && model.status === "installed")
-    // Account/CLI discovery must never hold up local ingestion or search.
-    void getEnricher()
-    const activeEnricher = enricher
-    let reconciledJobs = repository.cancelTranscriptionsBlockedByFailedProbe()
-    if (diarizationRuntime) reconciledJobs += repository.ensureDiarizationJobs(SHERPA_ENGINE_VERSION)
-    else reconciledJobs += repository.cancelPendingJobsByStage("diarize")
-    if (activeEnricher) reconciledJobs += repository.ensureEnrichmentJobs(activeEnricher.version)
-    else reconciledJobs += repository.cancelPendingJobsByStage("enrich")
-    if (hasEmbeddingModel) {
-      reconciledJobs += repository.ensureEmbeddingJobs(BGE_EMBEDDING_VERSION)
-    } else {
-      reconciledJobs += repository.cancelPendingJobsByStage("embed")
-    }
-    if (reconciledJobs > 0) notifyJobsChanged()
-    const now = new Date()
-    const availableStages = [
-      ...(ffprobePath ? ["probe" as const] : []),
-      ...(transcriptionRuntime ? ["transcribe" as const] : []),
-      ...(diarizationRuntime ? ["diarize" as const] : []),
-      ...(activeEnricher ? ["enrich" as const] : []),
-      ...(hasEmbeddingModel ? ["embed" as const] : [])
-    ].filter((stage) => isJobStageAllowed(processingSchedule, stage, now))
-    if (availableStages.length === 0) return
-    const job = repository.claimNextJob(availableStages)
-    if (!job?.mediaId) return
-    notifyJobsChanged()
-    try {
-      if (job.stage === "probe" && ffprobePath) {
-        await runProbeJob(job.id, job.mediaId, ffprobePath, ffmpegPath)
-      } else if (job.stage === "transcribe" && transcriptionRuntime) {
-        await runTranscriptionJob(job.id, job.mediaId, transcriptionRuntime)
-      } else if (job.stage === "diarize" && diarizationRuntime && ffmpegPath) {
-        await runDiarizationJob(job.id, job.mediaId, ffmpegPath, diarizationRuntime)
-      } else if (job.stage === "embed") {
-        const activeEmbedder = await getEmbedder()
-        if (!activeEmbedder) throw new Error("The embedding model is not installed")
-        await runEmbeddingJob(job.id, job.mediaId, activeEmbedder)
-      } else if (job.stage === "enrich") {
-        if (!activeEnricher) throw new Error("Codex CLI is not installed and signed in")
-        await runEnrichmentJob(job.id, job.mediaId, activeEnricher)
+  const canEmbed = database.vectorSearchAvailable && isInstalled("bge-small-en-v1.5")
+
+  let reconciledJobs = repository.cancelTranscriptionsBlockedByFailedProbe()
+  reconciledJobs += speakerRuntime ? repository.ensureDiarizationJobs(SHERPA_ENGINE_VERSION) : repository.cancelPendingJobsByStage("diarize")
+  reconciledJobs += activeEnricher ? repository.ensureEnrichmentJobs(activeEnricher.version) : repository.cancelPendingJobsByStage("enrich")
+  reconciledJobs += canEmbed ? repository.ensureEmbeddingJobs(BGE_EMBEDDING_VERSION) : repository.cancelPendingJobsByStage("embed")
+  if (reconciledJobs > 0) notifyJobsChanged()
+
+  const runners: JobRunners = {}
+  if (ffprobePath) runners.probe = (job) => probeVideo(repository, { ffprobePath, ffmpegPath }, job)
+  const whisper = installations.find((model) => model.modelId === "whisper-small-en" && model.status === "installed")
+  const modelPath = models.getInstalledFile("whisper-small-en", "ggml-small.en.bin")
+  if (whisper && modelPath && ffmpegPath && whisperPath) {
+    const cuda = installations.find((model) => model.modelId === whisperCuda.id && model.status === "installed")
+    const acceleration = !cudaUnavailable && cuda?.path ? {
+      executable: join(cuda.path, "Release", "whisper-cli.exe"),
+      onUnavailable(error: unknown) {
+        console.warn("NVIDIA acceleration is unavailable. Using CPU transcription.", error)
+        cudaUnavailable = true
+        notifyModelsChanged()
       }
-    } catch (error) {
-      repository.updateJob(job.id, {
-        status: "failed",
-        error: error instanceof Error ? error.message : String(error)
-      })
-    }
-  } finally {
-    schedulerRunning = false
-    notifyJobsChanged()
+    } : undefined
+    const fastCpuModel = !process.env.VOD_SEARCH_WHISPER_PATH && process.platform === "win32" ? {
+      quantizer: join(dirname(whisperPath), "whisper-quantize.exe"),
+      cachePath: join(workPath, "small.en-q8.bin")
+    } : undefined
+    runners.transcribe = (job) => transcribeVideo(repository, {
+      ffmpegPath, whisperPath, modelPath, modelVersion: whisper.version, acceleration, fastCpuModel
+    }, job)
   }
+  if (speakerRuntime && ffmpegPath) runners.diarize = (job) => detectVideoSpeakers(repository, { ...speakerRuntime, ffmpegPath }, job)
+  if (activeEnricher) {
+    runners.enrich = (job) => summarizeVideo(repository, activeEnricher, () => configuredEnrichmentVersion(repository.getEnrichmentSettings()), job)
+  }
+  if (canEmbed) {
+    runners.embed = async (job) => {
+      const activeEmbedder = await getEmbedder()
+      if (!activeEmbedder) throw new Error("Meaning search is not installed.")
+      return embedVideo(repository, activeEmbedder, job)
+    }
+  }
+  const schedule = repository.getProcessingSchedule()
+  for (const stage of Object.keys(runners) as JobStage[]) {
+    if (!isJobStageAllowed(schedule, stage)) delete runners[stage]
+  }
+  return runners
 }
 
 async function getSpeakerAnalysis(mediaId: string): Promise<SpeakerAnalysis> {
   if (repository.getDiarizationVersion(mediaId) === SHERPA_ENGINE_VERSION) {
     return { state: "ready", error: null }
   }
+  // Without speech there are no voices to tell apart.
+  const hasNoSpeech = repository.getMedia(mediaId).hasAudio === false ||
+    (repository.getMediaJob(mediaId, "transcribe")?.status === "succeeded" && repository.getTranscriptVersion(mediaId) === null)
+  if (hasNoSpeech) return { state: "ready", error: null }
   const job = repository.getMediaJob(mediaId, "diarize")
   if (job?.status === "running") return { state: "running", error: null }
   if (job?.status === "failed") return { state: "failed", error: job.error }
-  if (job?.status === "queued" || job?.status === "paused") return { state: "queued", error: null }
+  if (job?.status === "queued") return { state: "queued", error: null }
   const engine = await sherpa.status()
   if (engine.state === "ready") return { state: "queued", error: null }
   return { state: "setup-required", error: engine.error }
-}
-
-interface TranscriptionRuntime {
-  ffmpegPath: string
-  whisperPath: string
-  modelPath: string
-  modelVersion: string
-}
-
-async function getTranscriptionRuntime(
-  installations: Awaited<ReturnType<ModelManager["list"]>>,
-  ffmpegPath: string | null
-): Promise<TranscriptionRuntime | null> {
-  if (!ffmpegPath) return null
-  const installation = installations.find((model) => model.modelId === "whisper-small-en")
-  if (installation?.status !== "installed") return null
-  const whisperPath = await findRuntimeExecutable("whisper-cli")
-  const modelPath = models.getInstalledFile("whisper-small-en", "ggml-small.en.bin")
-  if (!whisperPath || !modelPath) return null
-  return { ffmpegPath, whisperPath, modelPath, modelVersion: installation.version }
 }
 
 async function getEmbedder(): Promise<BgeEmbedder | null> {
@@ -411,7 +401,7 @@ async function getEmbedder(): Promise<BgeEmbedder | null> {
   embedderStarting = (async () => {
     const installation = (await models.list()).find((model) => model.modelId === "bge-small-en-v1.5")
     if (installation?.status !== "installed" || !installation.path) return null
-    const instance = new BgeEmbedder(installation.path)
+    const instance = new BgeEmbedder(installation.path, () => threadCounts(repository.getResourceMode()).embed)
     await instance.start()
     embedder = instance
     return instance
@@ -446,281 +436,28 @@ async function createEnricher(settings: EnrichmentSettings): Promise<TranscriptE
   return instance
 }
 
-async function getEnricher(): Promise<TranscriptEnricher | null> {
-  if (enricher) return enricher
-  if (enricherStarting || Date.now() < nextEnricherAttemptAt) return null
+async function refreshEnricher(): Promise<void> {
+  if (enricher || enricherStarting || Date.now() < nextEnricherAttemptAt) return
   const settings = repository.getEnrichmentSettings()
-  if (settings.provider === "off") return null
+  if (settings.provider === "off") return
   const generation = enrichmentGeneration
   enricherStarting = true
   try {
     const instance = await createEnricher(settings)
-    if (generation !== enrichmentGeneration) return null
+    if (generation !== enrichmentGeneration) return
     enricher = instance
     enrichmentSetupError = null
-    return instance
   } catch (error) {
-    if (generation === enrichmentGeneration) {
-      nextEnricherAttemptAt = Date.now() + 30_000
-      enrichmentSetupError = error instanceof Error ? error.message : String(error)
+    if (generation !== enrichmentGeneration) return
+    nextEnricherAttemptAt = Date.now() + 30_000
+    const message = error instanceof Error ? error.message : String(error)
+    if (message !== enrichmentSetupError) {
+      enrichmentSetupError = message
+      notifyJobsChanged()
     }
-    return null
   } finally {
     enricherStarting = false
   }
-}
-
-async function runProbeJob(
-  jobId: string,
-  mediaId: string,
-  ffprobePath: string,
-  ffmpegPath: string | null
-): Promise<void> {
-  const mediaPath = repository.getMediaPath(mediaId)
-  if (!mediaPath) throw new Error("The media file is no longer available")
-  const metadata = await probeMedia(ffprobePath, mediaPath)
-  repository.updateMediaProbe(mediaId, metadata)
-  repository.updateJob(jobId, { progress: 0.5 })
-
-  if (ffmpegPath && metadata.subtitles.length > 0 && repository.getTranscriptVersion(mediaId) === null) {
-    const subtitle = preferredSubtitle(metadata.subtitles)
-    try {
-      const content = await extractEmbeddedSubtitle(ffmpegPath, mediaPath, subtitle.streamIndex)
-      const segments = parseSubtitle(content, ".srt")
-      if (segments.length > 0) {
-        const media = repository.getMedia(mediaId)
-        repository.replaceTranscript(
-          mediaId,
-          "embedded",
-          `embedded-v1:${media.quickFingerprint}:${subtitle.streamIndex}`,
-          segments
-        )
-        repository.replaceChunks(mediaId, "chunk-v1", chunkTranscript(segments))
-        repository.requeueJob(mediaId, "enrich")
-        repository.cancelJob(mediaId, "transcribe")
-      }
-    } catch (error) {
-      console.warn(`Embedded subtitles could not be extracted for ${mediaPath}; Whisper will be used instead.`, error)
-    }
-  }
-
-  if (repository.getTranscriptVersion(mediaId) === null) repository.enqueueJob(mediaId, "transcribe")
-  else repository.cancelJob(mediaId, "transcribe")
-
-  repository.updateJob(jobId, { status: "succeeded", progress: 1, error: null })
-  notifyLibraryChanged()
-}
-
-async function runTranscriptionJob(
-  jobId: string,
-  mediaId: string,
-  runtime: TranscriptionRuntime
-): Promise<void> {
-  const mediaPath = repository.getMediaPath(mediaId)
-  if (!mediaPath) throw new Error("The media file is no longer available")
-  const media = repository.getMedia(mediaId)
-  const version = `whisper-small-en:${runtime.modelVersion}:${media.quickFingerprint}`
-  const existingVersion = repository.getTranscriptVersion(mediaId)
-  if (existingVersion === version || existingVersion?.startsWith("sidecar-") || existingVersion?.startsWith("embedded-")) {
-    repository.requeueJob(mediaId, "enrich")
-    repository.updateJob(jobId, { status: "succeeded", progress: 1, error: null })
-    return
-  }
-
-  const segments = await transcribeWithWhisper({
-    ffmpegPath: runtime.ffmpegPath,
-    whisperPath: runtime.whisperPath,
-    modelPath: runtime.modelPath,
-    mediaPath,
-    threads: diarizationThreads(repository.getResourceMode()),
-    onProgress: (progress) => {
-      repository.updateJob(jobId, { progress: Math.max(0.02, Math.min(0.95, progress)) })
-      notifyJobsChanged()
-    }
-  })
-  if (segments.length === 0) throw new Error("Whisper produced an empty transcript")
-
-  if (repository.getMedia(mediaId).quickFingerprint !== media.quickFingerprint) {
-    repository.requeueJob(mediaId, "transcribe")
-    return
-  }
-  const currentVersion = repository.getTranscriptVersion(mediaId)
-  if (!currentVersion?.startsWith("sidecar-") && !currentVersion?.startsWith("embedded-")) {
-    repository.replaceTranscript(mediaId, "whisper", version, segments)
-    repository.setMediaStage(mediaId, "transcribed")
-    repository.replaceChunks(mediaId, "chunk-v1", chunkTranscript(segments))
-    repository.requeueJob(mediaId, "enrich")
-  }
-  repository.updateJob(jobId, { status: "succeeded", progress: 1, error: null })
-  notifyLibraryChanged()
-}
-
-async function runDiarizationJob(
-  jobId: string,
-  mediaId: string,
-  ffmpegPath: string,
-  runtime: NonNullable<Awaited<ReturnType<SherpaManager["runtime"]>>>
-): Promise<void> {
-  const mediaPath = repository.getMediaPath(mediaId)
-  if (!mediaPath) throw new Error("The media file is no longer available")
-  const fingerprint = repository.getMedia(mediaId).quickFingerprint
-  const result = await runSherpaWorker({
-    ...runtime,
-    ffmpegPath,
-    mediaPath,
-    threads: transcriptionThreads(repository.getResourceMode()),
-    onProgress: (progress) => {
-      repository.updateJob(jobId, { progress: Math.max(0.02, Math.min(0.95, progress)) })
-      notifyJobsChanged()
-    }
-  })
-  if (repository.getMedia(mediaId).quickFingerprint !== fingerprint) {
-    repository.requeueJob(mediaId, "diarize")
-    return
-  }
-  repository.replaceSpeakerDiarization(mediaId, SHERPA_ENGINE_VERSION, result.speakers, result.turns)
-  repository.updateJob(jobId, { status: "succeeded", progress: 1, error: null })
-  notifyLibraryChanged()
-}
-
-function runSherpaWorker(options: Omit<SherpaOptions, "signal">): Promise<SherpaResult> {
-  const { onProgress, ...workerData } = options
-  return new Promise((resolve, reject) => {
-    const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH"
-    const worker = fork(join(__dirname, "sherpa-worker.js"), [], {
-      execPath: process.execPath,
-      env: {
-        ...process.env,
-        ELECTRON_RUN_AS_NODE: "1",
-        [pathKey]: `${getSherpaNativeLibraryPath()};${process.env[pathKey] ?? ""}`
-      },
-      serialization: "advanced",
-      stdio: ["ignore", "ignore", "pipe", "ipc"]
-    })
-    let settled = false
-    let stderr = ""
-    const finish = (callback: () => void): void => {
-      if (settled) return
-      settled = true
-      callback()
-    }
-    worker.stderr?.setEncoding("utf8")
-    worker.stderr?.on("data", (chunk: string) => { stderr += chunk })
-    worker.on("message", (message: { type: string; progress?: number; result?: SherpaResult; error?: string }) => {
-      if (message.type === "progress" && message.progress !== undefined) onProgress?.(message.progress)
-      else if (message.type === "result" && message.result) finish(() => resolve(message.result!))
-      else if (message.type === "error") finish(() => reject(new Error(message.error ?? "Sherpa diarization failed")))
-    })
-    worker.on("error", (error) => finish(() => reject(error)))
-    worker.on("exit", (code) => {
-      if (code !== 0) finish(() => reject(new Error(`Sherpa diarization process exited with code ${code}: ${stderr.slice(-1_000)}`)))
-    })
-    worker.send(workerData)
-  })
-}
-
-function preferredSubtitle(
-  subtitles: Array<{ streamIndex: number; language: string | null; title: string | null }>
-): { streamIndex: number; language: string | null; title: string | null } {
-  return subtitles.find((subtitle) => /^(en|eng|english)$/i.test(subtitle.language ?? "")) ?? subtitles[0]!
-}
-
-function transcriptionThreads(mode: "low" | "normal" | "high"): number {
-  const cores = Math.max(1, availableParallelism())
-  if (mode === "low") return Math.min(2, cores)
-  if (mode === "high") return Math.max(1, cores - 1)
-  return Math.max(1, Math.min(6, Math.ceil(cores / 2)))
-}
-
-function diarizationThreads(mode: "low" | "normal" | "high"): number {
-  const cores = Math.max(1, availableParallelism())
-  if (mode === "low") return 1
-  if (mode === "high") return Math.min(4, cores)
-  return Math.min(2, cores)
-}
-
-async function runEmbeddingJob(jobId: string, mediaId: string, activeEmbedder: BgeEmbedder): Promise<void> {
-  const chunks = repository.getChunksForEmbedding(mediaId)
-  if (chunks.length === 0) {
-    repository.updateJob(jobId, { status: "cancelled", error: null })
-    return
-  }
-  const chunkIds = chunks.map((chunk) => chunk.id)
-  let completed = 0
-  for (let index = 0; index < chunks.length; index += 32) {
-    const batch = chunks.slice(index, index + 32)
-    const embeddings = await activeEmbedder.embedPassages(batch.map(embeddingText))
-    if (!repository.areCurrentChunks(mediaId, chunkIds)) {
-      repository.requeueJob(mediaId, "embed")
-      return
-    }
-    repository.storeEmbeddings(
-      batch.map((chunk, batchIndex) => ({ chunkId: chunk.id, embedding: embeddings[batchIndex]! })),
-      BGE_EMBEDDING_VERSION
-    )
-    completed += batch.length
-    repository.updateJob(jobId, { progress: chunks.length ? completed / chunks.length : 1 })
-    notifyJobsChanged()
-  }
-  if (!repository.areCurrentChunks(mediaId, chunkIds)) {
-    repository.requeueJob(mediaId, "embed")
-    return
-  }
-  repository.finishEmbedding(mediaId)
-  repository.updateJob(jobId, { status: "succeeded", progress: 1, error: null })
-  notifyLibraryChanged()
-}
-
-async function runEnrichmentJob(jobId: string, mediaId: string, activeEnricher: TranscriptEnricher): Promise<void> {
-  const transcript = repository.getTranscript(mediaId).filter((segment) => segment.text.trim())
-  if (transcript.length === 0) throw new Error("No transcript is available for AI summaries")
-  const transcriptVersion = repository.getTranscriptVersion(mediaId)
-  if (!transcriptVersion) throw new Error("The transcript version is unavailable")
-  const topics = await activeEnricher.enrichTranscript(transcript.map((segment) => ({
-    segmentId: segment.id,
-    text: segment.text.trim().replace(/\s+/g, " ")
-  })))
-  if (configuredEnrichmentVersion(repository.getEnrichmentSettings()) !== activeEnricher.version) {
-    if (repository.getEnrichmentSettings().provider === "off") repository.updateJob(jobId, { status: "cancelled", error: null })
-    else repository.requeueJob(mediaId, "enrich")
-    return
-  }
-  if (repository.getTranscriptVersion(mediaId) !== transcriptVersion) {
-    repository.requeueJob(mediaId, "enrich")
-    return
-  }
-  repository.replaceChunksWithTopics(mediaId, materializeTopicChunks(transcript, topics), activeEnricher.version)
-  try {
-    await publishSharedMetadata(repository, mediaId)
-  } catch (error) {
-    console.warn(`Shared CutScout metadata could not be published for ${mediaId}:`, error)
-  }
-  repository.updateJob(jobId, { status: "succeeded", progress: 1, error: null })
-  repository.requeueJob(mediaId, "embed")
-  notifyLibraryChanged()
-}
-
-function materializeTopicChunks(transcript: TranscriptSegment[], topics: TranscriptTopic[]) {
-  const positions = new Map(transcript.map((segment, index) => [segment.id, index]))
-  return topics.map((topic, index) => {
-    const startIndex = positions.get(topic.startSegmentId)
-    if (startIndex === undefined) throw new Error(`AI topic referenced an unknown transcript segment: ${topic.startSegmentId}`)
-    const nextStartIndex = index + 1 < topics.length ? positions.get(topics[index + 1]!.startSegmentId) : transcript.length
-    if (nextStartIndex === undefined || nextStartIndex <= startIndex) throw new Error("AI topic boundaries are not ordered")
-    const segments = transcript.slice(startIndex, nextStartIndex)
-    const last = segments.at(-1)!
-    return {
-      startMs: segments[0]!.startMs,
-      endMs: last.endMs,
-      transcript: segments.map((segment) => segment.text.trim()).join(" ").replace(/\s+/g, " "),
-      summary: topic.summary,
-      entities: topic.entities,
-      events: topic.events,
-      aliases: topic.aliases,
-      searchPhrases: topic.searchPhrases,
-      confidence: topic.confidence
-    }
-  })
 }
 
 type RuntimeExecutable = "ffmpeg" | "ffprobe" | "whisper-cli"
@@ -741,7 +478,7 @@ async function findRuntimeExecutable(name: RuntimeExecutable): Promise<string | 
     resourcesPath ? join(resourcesPath, "runtime", process.platform, name) : undefined
   ].filter((value): value is string => Boolean(value))
   for (const candidate of candidates) {
-    try { await access(candidate); return candidate } catch { /* Continue to the next runtime location. */ }
+    if (await pathExists(candidate)) return candidate
   }
   return null
 }
@@ -750,14 +487,11 @@ async function findCodexCommand(): Promise<{ executablePath: string; prefixArgs:
   const prefixArgs = parseCodexPrefixArgs(process.env.VOD_SEARCH_CODEX_PREFIX_ARGS)
   const candidates = [process.env.VOD_SEARCH_CODEX_PATH, process.env.VOD_SEARCH_CODEX_MANAGED_PATH]
   for (const candidate of candidates) {
-    if (!candidate) continue
-    try {
-      await access(candidate)
-      return {
-        executablePath: candidate,
-        prefixArgs: candidate === process.env.VOD_SEARCH_CODEX_PATH ? prefixArgs : []
-      }
-    } catch { /* Try the next Codex location. */ }
+    if (!candidate || !await pathExists(candidate)) continue
+    return {
+      executablePath: candidate,
+      prefixArgs: candidate === process.env.VOD_SEARCH_CODEX_PATH ? prefixArgs : []
+    }
   }
   return { executablePath: process.platform === "win32" ? "codex.exe" : "codex", prefixArgs: [] }
 }
@@ -769,71 +503,6 @@ function parseCodexPrefixArgs(value: string | undefined): string[] {
     return Array.isArray(parsed) && parsed.every((item) => typeof item === "string") ? parsed : []
   } catch {
     return []
-  }
-}
-
-function embeddingText(chunk: ReturnType<Repository["getChunksForEmbedding"]>[number]): string {
-  return buildSemanticPassage({
-    summary: chunk.summary,
-    transcript: chunk.transcript,
-    metadata: [
-      safeJsonText(chunk.searchPhrasesJson),
-      safeJsonText(chunk.aliasesJson),
-      safeJsonText(chunk.entitiesJson),
-      safeJsonText(chunk.eventsJson)
-    ]
-  })
-}
-
-function safeJsonText(value: string): string {
-  try {
-    const parsed: unknown = JSON.parse(value)
-    if (!Array.isArray(parsed)) return ""
-    return parsed.map((item) => typeof item === "string" ? item : Object.values(item as object).join(" ")).join(" ")
-  } catch {
-    return ""
-  }
-}
-
-function startFolderScan(folderId: string, path: string, force = false): void {
-  if (activeScans.has(folderId)) {
-    rescanRequested.add(folderId)
-    return
-  }
-  if (!force && !isProcessingWindowOpen(repository.getProcessingSchedule().ingestion)) {
-    rescanRequested.add(folderId)
-    repository.setSourceFolderScanState(folderId, "queued")
-    notifyLibraryChanged()
-    notifyJobsChanged()
-    return
-  }
-  rescanRequested.delete(folderId)
-  repository.setSourceFolderScanState(folderId, "scanning")
-  notifyLibraryChanged()
-  const scan = scanSourceFolder(repository, folderId, path, {
-    onProgress: createThrottledNotification(notifyLibraryChanged, 500),
-    excludedPaths: [repository.getClipOutputFolder()].filter((value): value is string => Boolean(value))
-  }).catch((error) => {
-    console.error(`Failed to scan source folder ${path}:`, error)
-  }).finally(() => {
-    activeScans.delete(folderId)
-    notifyLibraryChanged()
-    notifyJobsChanged()
-    if (rescanRequested.delete(folderId)) startFolderScan(folderId, path)
-  })
-  activeScans.set(folderId, scan)
-}
-
-function drainScheduledScans(schedule: ProcessingSchedule): void {
-  if (!isProcessingWindowOpen(schedule.ingestion)) return
-  for (const folderId of [...rescanRequested]) {
-    if (activeScans.has(folderId)) continue
-    try {
-      const folder = repository.getSourceFolder(folderId)
-      startFolderScan(folder.id, folder.path)
-    } catch {
-      rescanRequested.delete(folderId)
-    }
   }
 }
 
@@ -849,34 +518,4 @@ async function publishSourceFolder(folderId: string): Promise<void> {
     }
     if (batch.length < 500) return
   }
-}
-
-function ensureFolderWatcher(folderId: string, path: string): void {
-  if (folderWatchers.has(folderId)) return
-  const watcher = watch(path, {
-    ignoreInitial: true,
-    persistent: true,
-    awaitWriteFinish: { stabilityThreshold: 1_500, pollInterval: 100 },
-    followSymlinks: false
-  })
-  const changed = (changedPath: string): void => {
-    if (!isRelevantLibraryPath(changedPath)) return
-    const clipOutputFolder = repository.getClipOutputFolder()
-    if (clipOutputFolder && isPathWithin(changedPath, clipOutputFolder)) return
-    const previous = rescanTimers.get(folderId)
-    if (previous) clearTimeout(previous)
-    const timer = setTimeout(() => {
-      rescanTimers.delete(folderId)
-      startFolderScan(folderId, path)
-    }, 2_000)
-    rescanTimers.set(folderId, timer)
-  }
-  watcher.on("add", changed).on("change", changed).on("unlink", changed)
-  watcher.on("error", (error) => console.error(`Source folder watcher failed for ${path}:`, error))
-  folderWatchers.set(folderId, watcher)
-}
-
-function isRelevantLibraryPath(path: string): boolean {
-  return [".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".srt", ".vtt", ".ass"]
-    .includes(extname(path).toLowerCase())
 }

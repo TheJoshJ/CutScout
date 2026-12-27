@@ -22,6 +22,16 @@ describe("CodexEnricher", () => {
     await expect(enricher.enrichTranscript([{ segmentId: 42, text: "I died to the Kalphite King." }])).resolves.toHaveLength(1)
   })
 
+  it("stops Codex when the job is stopped", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vod-search-codex-test-"))
+    temporaryPaths.push(root)
+    const executable = join(root, "hanging-codex.mjs")
+    await writeFile(executable, "setInterval(() => undefined, 1000)")
+    const enricher = new CodexEnricher()
+    await enricher.start({ executablePath: process.execPath, executablePrefixArgs: [executable], workspacePath: join(root, "workspace") })
+    await expect(enricher.enrichTranscript([{ segmentId: 42, text: "A transcript" }], AbortSignal.timeout(200))).rejects.toThrow("Codex could not summarize this video.")
+  })
+
   it("uses a managed skill and validates structured transcript enrichment", async () => {
     const root = await mkdtemp(join(tmpdir(), "vod-search-codex-test-"))
     temporaryPaths.push(root)

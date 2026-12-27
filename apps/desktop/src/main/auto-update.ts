@@ -8,7 +8,8 @@ const recurringCheckIntervalMs = 4 * 60 * 60 * 1000
 
 export function registerAutoUpdates(
   isPackaged: boolean,
-  getMainWindow: () => BrowserWindow | null
+  getMainWindow: () => BrowserWindow | null,
+  confirmQuit: () => Promise<boolean>
 ): () => void {
   if (!isPackaged) return () => undefined
 
@@ -18,13 +19,14 @@ export function registerAutoUpdates(
   autoUpdater.logger = console
 
   let checking = false
-  let prompting = false
+  let offeredVersion: string | null = null
 
   const check = async (): Promise<void> => {
     if (checking) return
     checking = true
     try {
-      await autoUpdater.checkForUpdates()
+      // The download is a second promise, which rejects when the connection drops midway.
+      await (await autoUpdater.checkForUpdates())?.downloadPromise
     } catch (error) {
       console.warn("CutScout could not check for updates:", error)
     } finally {
@@ -37,11 +39,10 @@ export function registerAutoUpdates(
   }
 
   const onDownloaded = (update: UpdateDownloadedEvent): void => {
-    if (prompting) return
-    prompting = true
-    void showUpdateReady(update.version, getMainWindow()).finally(() => {
-      prompting = false
-    })
+    // Every later check reports the same download again; "Later" was already an answer.
+    if (offeredVersion === update.version) return
+    offeredVersion = update.version
+    void showUpdateReady(update.version, getMainWindow(), confirmQuit)
   }
 
   autoUpdater.on("error", onError)
@@ -60,7 +61,11 @@ export function registerAutoUpdates(
   }
 }
 
-async function showUpdateReady(version: string, mainWindow: BrowserWindow | null): Promise<void> {
+async function showUpdateReady(
+  version: string,
+  mainWindow: BrowserWindow | null,
+  confirmQuit: () => Promise<boolean>
+): Promise<void> {
   const options = {
     type: "info" as const,
     title: "CutScout update ready",
@@ -74,5 +79,5 @@ async function showUpdateReady(version: string, mainWindow: BrowserWindow | null
   const result = mainWindow && !mainWindow.isDestroyed()
     ? await dialog.showMessageBox(mainWindow, options)
     : await dialog.showMessageBox(options)
-  if (result.response === 0) autoUpdater.quitAndInstall(false, true)
+  if (result.response === 0 && await confirmQuit()) autoUpdater.quitAndInstall(false, true)
 }

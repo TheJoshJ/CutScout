@@ -7,6 +7,32 @@ import { sharedTranscriptBundleSchema } from "@vod-search/contracts"
 import { importSharedMetadata, publishSharedMetadata, sharedBundlePath } from "./shared-metadata.js"
 
 describe("shared CutScout metadata", () => {
+  it("can be read back when captions overlap where one topic ends and the next begins", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vod-search-shared-"))
+    const databases = [openDatabase(":memory:"), openDatabase(":memory:")]
+    try {
+      const [first, second] = databases.map((database) => {
+        const repository = new Repository(database.db)
+        const media = repository.upsertMedia({
+          sourceFolderId: repository.addSourceFolder(root, root, true).id, relativePath: "talk.mp4", canonicalPath: join(root, "talk.mp4"),
+          displayName: "talk.mp4", sizeBytes: 1_024, modifiedAtMs: 100, quickFingerprint: "b".repeat(64), durationMs: 9_000
+        })
+        return { repository, mediaId: media.id }
+      }) as [{ repository: Repository; mediaId: string }, { repository: Repository; mediaId: string }]
+      const lines = [{ startMs: 1_000, endMs: 5_000, text: "Two people" }, { startMs: 4_000, endMs: 9_000, text: "talk at once." }]
+      first.repository.replaceTranscript(first.mediaId, "sidecar", "sidecar-v2:1:1", lines)
+      first.repository.replaceChunksWithTopics(first.mediaId, lines.map(({ text, ...times }) => (
+        { ...times, transcript: text, summary: text, entities: [], events: [], aliases: [], searchPhrases: [], confidence: 1 }
+      )), "topics-v1")
+      expect(await publishSharedMetadata(first.repository, first.mediaId)).toBe(true)
+      expect(await importSharedMetadata(second.repository, second.mediaId, root)).toBe("used")
+      expect(second.repository.getMediaSummaries(second.mediaId)).toHaveLength(2)
+    } finally {
+      for (const database of databases) database.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it("publishes a portable bundle and imports it into a fresh local index", async () => {
     const root = await mkdtemp(join(tmpdir(), "vod-search-shared-"))
     const fingerprint = "a".repeat(64)
@@ -80,7 +106,7 @@ describe("shared CutScout metadata", () => {
         durationMs: 20_000
       })
 
-      expect(await importSharedMetadata(second, importedMedia.id, root)).toBe(true)
+      expect(await importSharedMetadata(second, importedMedia.id, root)).toBe("used")
       expect(second.getTranscript(importedMedia.id).map((segment) => segment.text)).toEqual(
         first.getTranscript(original.id).map((segment) => segment.text)
       )

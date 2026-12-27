@@ -1,118 +1,176 @@
 import { execFile } from "node:child_process"
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { promisify } from "node:util"
-import type { NormalizedVideoRect, ShortFormCaptionCue, ShortFormProject } from "@vod-search/contracts"
+import {
+  shortFormCaptionLook,
+  shortFormCaptionLooks,
+  shortFormCaptionMargin,
+  shortFormCaptionWords,
+  shortFormFrame,
+  shortFormLineDirection,
+  shortFormPanels,
+  shortFormWordStarts,
+  shownShortFormCaptions,
+  type NormalizedVideoRect,
+  type ShortFormProject
+} from "@vod-search/contracts"
+import { exportSafely } from "./export-file.js"
+import { ffmpegPath, runFfmpeg } from "./ffmpeg.js"
 
-const execFileAsync = promisify(execFile)
-const OUTPUT_WIDTH = 1080
-const OUTPUT_HEIGHT = 1920
+const captionsFile = "captions.ass"
+/**
+ * Seconds decoded before the clip and thrown away. FFmpeg lands between keyframes
+ * in formats such as .ts, and shows nothing until the next one.
+ */
+const leadIn = 12
 
 export interface ShortFormExportInput {
   project: ShortFormProject
   sourcePath: string
   outputPath: string
   resourcesPath: string
-  environment?: NodeJS.ProcessEnv
-  execute?: (executablePath: string, args: string[]) => Promise<unknown>
+  execute?: (executablePath: string, args: string[], cwd: string) => Promise<void>
 }
 
 export async function exportShortFormVideo(input: ShortFormExportInput): Promise<void> {
-  const environment = input.environment ?? process.env
-  const ffmpegPath = environment.VOD_SEARCH_FFMPEG_PATH ?? join(
-    input.resourcesPath,
-    "runtime",
-    "windows",
-    "ffmpeg",
-    "bin",
-    "ffmpeg.exe"
-  )
-  await access(ffmpegPath)
-
-  const workingDirectory = await mkdtemp(join(tmpdir(), "vod-search-short-form-"))
+  const execute = input.execute ?? runFfmpeg
+  const ffmpeg = ffmpegPath(input.resourcesPath)
+  const missingColors = await findMissingColors(ffmpeg, input.sourcePath)
+  // FFmpeg runs inside this folder and reads the captions by bare file name: its
+  // filter syntax cannot express every Windows path, such as one with an apostrophe.
+  const workingDirectory = await mkdtemp(join(tmpdir(), "cutscout-short-"))
   try {
-    const hasCaptions = input.project.captionStyle.enabled && input.project.captions.length > 0
-    const subtitlePath = hasCaptions ? join(workingDirectory, "captions.ass") : null
-    if (subtitlePath) await writeFile(subtitlePath, buildAssCaptions(input.project), "utf8")
-    const args = buildShortFormArguments(input.sourcePath, input.outputPath, input.project, subtitlePath)
-    if (input.execute) await input.execute(ffmpegPath, args)
-    else await execFileAsync(ffmpegPath, args, { windowsHide: true, maxBuffer: 8 * 1024 * 1024 })
+    const captions = buildAssCaptions(input.project)
+    if (captions) await writeFile(join(workingDirectory, captionsFile), captions, "utf8")
+    await exportSafely(input.sourcePath, input.outputPath, (temporaryPath) => execute(
+      ffmpeg,
+      buildShortFormArguments(input.sourcePath, temporaryPath, input.project, captions !== null, missingColors),
+      workingDirectory
+    ))
   } finally {
     await rm(workingDirectory, { recursive: true, force: true })
   }
+}
+
+type ColorSpace = "bt709" | "smpte170m"
+
+/**
+ * Many recordings do not say how their colors are stored. Players then go by the
+ * height of the picture, but FFmpeg does not. Returns null for those that do say.
+ */
+async function findMissingColors(ffmpeg: string, sourcePath: string): Promise<ColorSpace | null> {
+  const { stdout } = await promisify(execFile)(
+    join(dirname(ffmpeg), "ffprobe.exe"),
+    ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height,color_space", "-of", "json", sourcePath],
+    { windowsHide: true }
+  ).catch(() => ({ stdout: "{}" }))
+  const { streams: [video] = [] } = JSON.parse(stdout) as { streams?: Array<{ height?: number; color_space?: string }> }
+  if (video?.color_space) return null
+  return (video?.height ?? 720) < 720 ? "smpte170m" : "bt709"
 }
 
 export function buildShortFormArguments(
   sourcePath: string,
   outputPath: string,
   project: ShortFormProject,
-  subtitlePath: string | null
+  withCaptions: boolean,
+  missingColors: ColorSpace | null = null
 ): string[] {
-  const durationMs = project.endMs - project.startMs
-  const filter = buildShortFormFilter(project, subtitlePath)
+  const lead = leadInSeconds(project)
   return [
     "-hide_banner",
     "-loglevel", "error",
     "-y",
-    "-ss", seconds(project.startMs),
+    "-abort_on", "empty_output",
+    "-ss", seconds(project.startMs - lead * 1000),
     "-i", sourcePath,
-    "-t", seconds(durationMs),
-    "-filter_complex", filter,
-    "-map", "[short-form-video]",
+    "-t", seconds(project.endMs - project.startMs),
+    "-filter_complex", buildShortFormFilter(project, withCaptions, missingColors),
+    "-map", "[short]",
     "-map", "0:a:0?",
     "-c:v", "libopenh264",
     "-b:v", "8M",
-    "-r", "30",
     "-pix_fmt", "yuv420p",
     "-c:a", "aac",
     "-b:a", "192k",
-    "-af", "aresample=async=1:first_pts=0",
+    "-af", `atrim=start=${lead},asetpts=PTS-${lead}/TB,aresample=async=1:first_pts=0`,
     "-movflags", "+faststart",
     outputPath
   ]
 }
 
-export function buildShortFormFilter(project: ShortFormProject, subtitlePath: string | null): string {
-  const contentHeight = even(Math.max(2, Math.min(OUTPUT_HEIGHT - 2, OUTPUT_HEIGHT * project.layout.contentFraction)))
-  const faceHeight = OUTPUT_HEIGHT - contentHeight
-  const content = cropChain("content-source", "content", project.layout.contentRect, contentHeight)
-  const face = cropChain("face-source", "face", project.layout.faceRect, faceHeight)
-  const top = project.layout.faceFirst ? "face" : "content"
-  const bottom = project.layout.faceFirst ? "content" : "face"
-  const stackOutput = subtitlePath ? "stacked" : "short-form-video"
-  const filters = [
-    "[0:v]setpts=PTS-STARTPTS,split=2[content-source][face-source]",
-    content,
-    face,
-    `[${top}][${bottom}]vstack=inputs=2[${stackOutput}]`
-  ]
-  if (subtitlePath) {
-    filters.push(`[stacked]subtitles=filename='${escapeFilterPath(subtitlePath)}'[short-form-video]`)
-  }
-  return filters.join(";")
+export function buildShortFormFilter(project: ShortFormProject, withCaptions: boolean, missingColors: ColorSpace | null = null): string {
+  const panels = shortFormPanels(project.layout)
+  const labels = (name: string): string => panels.map((_, index) => `[${name}${index}]`).join("")
+  return [
+    // An even frame rate first: a slow or uneven recording may have no frame of its own where the clip or a caption starts.
+    `[0:v]fps=30:start_time=0,trim=start=${leadInSeconds(project)},setpts=PTS-STARTPTS`
+      // Square pixels next, so crops mean the same here as in the preview, and the colors players expect of HD video.
+      + `${missingColors ? `,setparams=colorspace=${missingColors}` : ""},scale=iw*sar:ih:out_color_matrix=bt709,setsar=1,split=${panels.length}${labels("source")}`,
+    ...panels.map((panel, index) => `[source${index}]${cropFilter(project.layout[panel.source], panel.height)}[panel${index}]`),
+    `${labels("panel")}${[panels.length > 1 && `vstack=inputs=${panels.length}`, withCaptions && `ass=${captionsFile}`].filter(Boolean).join() || "null"}[short]`
+  ].join(";")
 }
 
-export function buildAssCaptions(project: ShortFormProject): string {
-  const style = project.captionStyle
-  const preset = captionPreset(style.preset)
-  const primary = assColor(style.textColor)
-  const accent = assColor(style.highlightColor)
-  const position = `\\an5\\pos(${OUTPUT_WIDTH / 2},${Math.round(OUTPUT_HEIGHT * style.positionY)})`
-  const events = project.captions
-    .flatMap((cue) => captionEvents(cue, project.startMs, project.endMs, position, primary, accent, style.uppercase, style.preset === "impact"))
-    .join("\n")
+/** Whole seconds, so that a frame falls exactly on the start of the clip. */
+function leadInSeconds(project: ShortFormProject): number {
+  return Math.min(leadIn, Math.floor(project.startMs / 1000))
+}
 
+/** Captions as an ASS file, or null when there are none to draw. */
+export function buildAssCaptions(project: ShortFormProject): string | null {
+  const style = project.captionStyle
+  const cues = shownShortFormCaptions(project.captions)
+    .filter((cue) => cue.endMs > project.startMs && cue.startMs < project.endMs)
+  if (!style.enabled || cues.length === 0) return null
+
+  const { width, height } = shortFormFrame
+  const presetLook = shortFormCaptionLooks[style.preset]
+  const position = `\\an5\\pos(${width / 2},${Math.round(height * style.positionY)})`
+  const primary = assColor(style.textColor)
+  const events = cues.flatMap((cue) => {
+    const words = shortFormCaptionWords(cue, style)
+    const look = shortFormCaptionLook(words, style)
+    const direction = shortFormLineDirection(words)
+    // An invisible right-to-left letter in front makes libass read a line from the right.
+    const lineStart = direction === "rtl" ? "\u200F" : ""
+    const size = style.fontSize * (cue.fit?.scale ?? 1)
+    const tags = [
+      position,
+      // ASS sizes text by the height of a line, not by the em.
+      `\\fs${decimal(size * (look.ascent + look.descent))}\\bord${decimal(size * look.outline)}`,
+      look.box ? `\\xshad${decimal(size * look.box.paddingX)}\\yshad${decimal(size * look.box.paddingY)}` : "",
+      // With line breaks from the preview, libass must not add its own.
+      cue.fit ? "\\q2" : "",
+      look.font === presetLook.font ? "" : `\\fn${look.font}\\b${look.weight}`,
+      // Lets the first letter of a line decide which side it starts from.
+      direction === "rtl" ? "\\fe-1" : ""
+    ].join("")
+    const line = (startMs: number, endMs: number, spoken: number): string => dialogue(project, startMs, endMs, `{${tags}}${words.map((word, index) => {
+      const gap = index === 0 ? lineStart : cue.fit?.lineStarts.includes(index) ? `\\N${lineStart}` : " "
+      const text = escapeAssText(word)
+      return gap + (index === spoken ? `{\\c${assColor(style.highlightColor)}}${text}{\\c${primary}}` : text)
+    }).join("")}`)
+    if (!look.followsSpeech || words.length === 1) return line(cue.startMs, cue.endMs, -1)
+    const starts = shortFormWordStarts(words, cue)
+    return starts.map((startMs, spoken) => line(startMs, starts[spoken + 1] ?? cue.endMs, spoken))
+  }).filter(Boolean).join("\n")
+
+  // BorderStyle 4 draws one box behind the whole caption, in the shadow's color.
+  const boxColor = assColor("#000000", presetLook.box?.opacity ?? 1)
   return `[Script Info]
 ScriptType: v4.00+
-PlayResX: ${OUTPUT_WIDTH}
-PlayResY: ${OUTPUT_HEIGHT}
+PlayResX: ${width}
+PlayResY: ${height}
 ScaledBorderAndShadow: yes
-WrapStyle: 2
+WrapStyle: 0
+Kerning: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,${preset.font},${style.fontSize},${primary},${accent},&H00000000,${preset.backColor},${preset.bold ? -1 : 0},0,0,0,100,100,0,0,${preset.borderStyle},${preset.outline},${preset.shadow},5,36,36,36,1
+Style: Default,${presetLook.font},${style.fontSize},${primary},${primary},&H00000000,${boxColor},0,0,0,0,100,100,0,0,${presetLook.box ? 4 : 1},0,0,5,${shortFormCaptionMargin},${shortFormCaptionMargin},0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -120,67 +178,23 @@ ${events}
 `
 }
 
-function cropChain(input: string, output: string, rect: NormalizedVideoRect, targetHeight: number): string {
+/** Fills 1080 x height with the middle of the chosen part of the picture. */
+function cropFilter(rect: NormalizedVideoRect, height: number): string {
+  const { width } = shortFormFrame
   const crop = [
     `w='max(2,trunc(iw*${decimal(rect.width)}/2)*2)'`,
     `h='max(2,trunc(ih*${decimal(rect.height)}/2)*2)'`,
     `x='trunc(iw*${decimal(rect.x)})'`,
     `y='trunc(ih*${decimal(rect.y)})'`
   ].join(":")
-  return `[${input}]crop=${crop},scale=${OUTPUT_WIDTH}:${targetHeight}:force_original_aspect_ratio=increase:flags=lanczos,crop=${OUTPUT_WIDTH}:${targetHeight},setsar=1[${output}]`
+  return `crop=${crop},scale=${width}:${height}:force_original_aspect_ratio=increase:flags=lanczos,crop=${width}:${height},setsar=1`
 }
 
-function captionEvents(
-  cue: ShortFormCaptionCue,
-  clipStartMs: number,
-  clipEndMs: number,
-  position: string,
-  primaryColor: string,
-  accentColor: string,
-  uppercase: boolean,
-  highlightWords: boolean
-): string[] {
-  const startMs = Math.max(cue.startMs, clipStartMs) - clipStartMs
-  const endMs = Math.min(cue.endMs, clipEndMs) - clipStartMs
-  if (endMs <= startMs) return []
-  const rawText = uppercase ? cue.text.toLocaleUpperCase("en-US") : cue.text
-  const words = rawText.split(/\s+/).filter(Boolean)
-  if (!highlightWords || words.length <= 1) {
-    return [dialogue(startMs, endMs, `{${position}}${escapeAssText(rawText)}`)]
-  }
-
-  const duration = endMs - startMs
-  const weights = words.map((word) => Math.max(1, word.replace(/[^\p{L}\p{N}]/gu, "").length))
-  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0)
-  let cursor = startMs
-  return words.map((_, activeIndex) => {
-    const next = activeIndex === words.length - 1
-      ? endMs
-      : cursor + duration * (weights[activeIndex] ?? 1) / totalWeight
-    const text = words.map((word, index) => index === activeIndex
-      ? `{\\c${accentColor}}${escapeAssText(word)}{\\c${primaryColor}}`
-      : escapeAssText(word)).join(" ")
-    const event = dialogue(cursor, next, `{${position}}${text}`)
-    cursor = next
-    return event
-  })
-}
-
-function dialogue(startMs: number, endMs: number, text: string): string {
-  return `Dialogue: 0,${assTimestamp(startMs)},${assTimestamp(endMs)},Default,,0,0,0,,${text}`
-}
-
-function captionPreset(preset: ShortFormProject["captionStyle"]["preset"]): {
-  font: string
-  bold: boolean
-  borderStyle: number
-  outline: number
-  shadow: number
-  backColor: string
-} {
-  if (preset === "clean") return { font: "Segoe UI Semibold", bold: true, borderStyle: 3, outline: 3, shadow: 0, backColor: "&H72000000" }
-  if (preset === "minimal") return { font: "Segoe UI", bold: false, borderStyle: 1, outline: 2, shadow: 0, backColor: "&H00000000" }
-  return { font: "Arial Black", bold: true, borderStyle: 1, outline: 7, shadow: 2, backColor: "&H00000000" }
+/** One line of the captions file, or an empty string when it falls outside the clip. */
+function dialogue(project: ShortFormProject, startMs: number, endMs: number, text: string): string {
+  const start = assTimestamp(Math.max(startMs, project.startMs) - project.startMs)
+  const end = assTimestamp(Math.min(endMs, project.endMs) - project.startMs)
+  return start < end ? `Dialogue: 0,${start},${end},Default,,0,0,0,,${text}` : ""
 }
 
 function assTimestamp(milliseconds: number): string {
@@ -192,21 +206,15 @@ function assTimestamp(milliseconds: number): string {
   return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(remainder).padStart(2, "0")}`
 }
 
-function assColor(hex: string): string {
-  const [red, green, blue] = [hex.slice(1, 3), hex.slice(3, 5), hex.slice(5, 7)]
-  return `&H00${blue}${green}${red}`.toUpperCase()
+/** ASS colors are blue-green-red, and their alpha counts up to transparent. */
+function assColor(hex: string, opacity = 1): string {
+  const alpha = Math.round((1 - opacity) * 255).toString(16).padStart(2, "0")
+  return `&H${alpha}${hex.slice(5, 7)}${hex.slice(3, 5)}${hex.slice(1, 3)}`.toUpperCase()
 }
 
+/** ASS has no escape for a backslash, so an invisible joiner keeps it from starting a command. */
 function escapeAssText(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/{/g, "\\{").replace(/}/g, "\\}").replace(/\r?\n/g, "\\N")
-}
-
-function escapeFilterPath(path: string): string {
-  return path
-    .replace(/\\/g, "/")
-    .replace(/\\/g, "\\\\")
-    .replace(/:/g, "\\:")
-    .replace(/'/g, "\\'")
+  return value.replace(/\\/g, "\\\u2060").replace(/([{}])/g, "\\$1")
 }
 
 function seconds(milliseconds: number): string {
@@ -215,8 +223,4 @@ function seconds(milliseconds: number): string {
 
 function decimal(value: number): string {
   return value.toFixed(6)
-}
-
-function even(value: number): number {
-  return Math.round(value / 2) * 2
 }

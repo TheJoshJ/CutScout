@@ -17,14 +17,30 @@ interface RpcResponse {
   error?: string
 }
 
+export interface OpenedIndex {
+  path: string
+  legacyCaptions?: number
+  skippedPath: string | null
+}
+
 interface IndexerEvent {
   type: "event"
-  name: "ready" | "library-changed" | "jobs-changed" | "models-changed"
+  name: "ready" | "library-changed" | "jobs-changed" | "models-changed" | "restarted" | "stopped"
   payload?: unknown
 }
 
+const maxRestarts = 3
+const restartWindowMs = 60_000
+// Opening a large library can include upgrading its index, which must not be cut short.
+const startTimeoutMs = 5 * 60_000
+const requestTimeoutMs = 60_000
+
+const notRunning = "CutScout’s indexer is not running. Quit and reopen CutScout."
+
 export class IndexerClient {
   private child: UtilityProcess | null = null
+  private opened: Promise<OpenedIndex> | null = null
+  private restarts: number[] = []
   private readonly pending = new Map<string, {
     resolve: (value: unknown) => void
     reject: (error: Error) => void
@@ -38,8 +54,8 @@ export class IndexerClient {
     resourcesPath: string,
     managedCodexPath: string,
     codexBinding: CodexCommandBinding | null
-  ): Promise<void> {
-    if (this.child) return
+  ): Promise<OpenedIndex> {
+    if (this.child) throw new Error("The indexer is already running")
     const entry = join(__dirname, "indexer.js")
     const child = utilityProcess.fork(entry, [], {
       serviceName: "CutScout Indexer",
@@ -56,27 +72,46 @@ export class IndexerClient {
     })
     this.child = child
     child.on("message", (message: RpcResponse | IndexerEvent) => this.onMessage(message))
+    let ready = false
+    let errorOutput = ""
     child.on("exit", (code) => {
-      const error = new Error(`Indexer exited with code ${code}`)
-      for (const pending of this.pending.values()) {
-        clearTimeout(pending.timer)
-        pending.reject(error)
-      }
-      this.pending.clear()
+      const detail = errorOutput.match(/^\w*Error: .*$/m)?.[0]
+      const error = new Error(`The indexer stopped unexpectedly${detail ? `: ${detail.replace(/^\w*Error: /, "")}` : ` (code ${code})`}`)
+      const unexpected = this.child === child
       this.child = null
+      const now = Date.now()
+      this.restarts = [...this.restarts.filter((at) => now - at < restartWindowMs), now]
+      const restarting = unexpected && ready && this.restarts.length <= maxRestarts
+      this.rejectPending(restarting ? "CutScout’s indexer stopped and is restarting. Try again in a moment." : notRunning)
+      this.emit("exit-before-ready", error)
+      if (!unexpected || !ready) return
+      if (!restarting) { this.emit("stopped", error.message); return }
+      console.error(`${error.message}. Restarting the indexer.`)
+      this.start(databasePath, modelsPath, resourcesPath, managedCodexPath, codexBinding)
+        .then(() => this.emit("restarted"), (reason: unknown) => this.emit("stopped", reason instanceof Error ? reason.message : String(reason)))
     })
-    child.stderr?.on("data", (chunk) => console.error(`[indexer] ${String(chunk).trimEnd()}`))
+    child.stderr?.on("data", (chunk) => {
+      errorOutput = `${errorOutput}${String(chunk)}`.slice(-8_000)
+      console.error(`[indexer] ${String(chunk).trimEnd()}`)
+    })
     child.stdout?.on("data", (chunk) => console.info(`[indexer] ${String(chunk).trimEnd()}`))
-    await this.waitForEvent("ready", 15_000)
+    this.opened = this.waitUntilReady(child)
+    const index = await this.opened
+    ready = true
+    return index
   }
 
-  request<T>(method: string, payload?: unknown, timeoutMs = 30_000): Promise<T> {
-    if (!this.child) return Promise.reject(new Error("Indexer is not running"))
+  /** Requests made while the indexer starts or restarts wait until it is ready. */
+  async request<T>(method: string, payload?: unknown, timeoutMs = requestTimeoutMs): Promise<T> {
+    await this.opened
+    const child = this.child
+    if (!child) throw new Error(notRunning)
     const id = randomUUID()
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(new Error(`Indexer request timed out: ${method}`))
+        console.warn(`The indexer did not answer ${method} within ${timeoutMs / 1000} seconds`)
+        reject(new Error("CutScout is busy with your library and did not answer in time. Try again in a moment."))
       }, timeoutMs)
       this.pending.set(id, {
         resolve: (value) => resolve(value as T),
@@ -84,11 +119,15 @@ export class IndexerClient {
         timer
       })
       const request: RpcRequest = { type: "request", id, method, payload }
-      this.child!.postMessage(request)
+      child.postMessage(request)
     })
   }
 
-  on(name: IndexerEvent["name"], listener: (payload: unknown) => void): () => void {
+  private emit(name: IndexerEvent["name"] | "exit-before-ready", payload?: unknown): void {
+    for (const listener of this.listeners.get(name) ?? []) listener(payload)
+  }
+
+  on(name: IndexerEvent["name"] | "exit-before-ready", listener: (payload: unknown) => void): () => void {
     const listeners = this.listeners.get(name) ?? new Set()
     listeners.add(listener)
     this.listeners.set(name, listeners)
@@ -106,11 +145,16 @@ export class IndexerClient {
     })
   }
 
-  private onMessage(message: RpcResponse | IndexerEvent): void {
-    if (message.type === "event") {
-      for (const listener of this.listeners.get(message.name) ?? []) listener(message.payload)
-      return
+  private rejectPending(reason: string): void {
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer)
+      pending.reject(new Error(reason))
     }
+    this.pending.clear()
+  }
+
+  private onMessage(message: RpcResponse | IndexerEvent): void {
+    if (message.type === "event") { this.emit(message.name, message.payload); return }
     const pending = this.pending.get(message.id)
     if (!pending) return
     clearTimeout(pending.timer)
@@ -119,17 +163,16 @@ export class IndexerClient {
     else pending.resolve(message.result)
   }
 
-  private waitForEvent(name: IndexerEvent["name"], timeoutMs: number): Promise<void> {
+  private waitUntilReady(child: UtilityProcess): Promise<OpenedIndex> {
     return new Promise((resolve, reject) => {
+      const stopWaiting = (): void => { clearTimeout(timer); offReady(); offExit() }
       const timer = setTimeout(() => {
-        unsubscribe()
-        reject(new Error(`Timed out waiting for indexer event: ${name}`))
-      }, timeoutMs)
-      const unsubscribe = this.on(name, () => {
-        clearTimeout(timer)
-        unsubscribe()
-        resolve()
-      })
+        stopWaiting()
+        child.kill()
+        reject(new Error("The indexer did not start in time"))
+      }, startTimeoutMs)
+      const offReady = this.on("ready", (payload) => { stopWaiting(); resolve(payload as OpenedIndex) })
+      const offExit = this.on("exit-before-ready", (error) => { stopWaiting(); reject(error as Error) })
     })
   }
 }

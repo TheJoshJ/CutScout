@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto"
+import { sep } from "node:path"
 import type { EnrichmentSettings } from "@vod-search/contracts"
 import type Database from "better-sqlite3"
 import {
+  youtubeId,
   type ProcessingSchedule,
+  type ProcessingState,
   type IndexStage,
   type Job,
   type JobStage,
@@ -17,7 +20,6 @@ import {
   type SpeakerReviewQueue,
   type TranscriptSegment,
   type TranscriptTopic,
-  type EnrichedChunk,
   type TranscriptSource
 } from "@vod-search/contracts"
 import { JobRepository } from "./job-repository.js"
@@ -25,6 +27,7 @@ import { SearchRepository, type LexicalHitRow } from "./search-repository.js"
 
 export type { LexicalHitRow } from "./search-repository.js"
 import {
+  assignSpeakers,
   averageEmbeddings,
   bestProfileMatch,
   bestSuggestion,
@@ -41,7 +44,8 @@ import {
   type MediaRow,
   type SourceFolderRow,
   type SpeakerProfileRow,
-  type SpeakerProfileWithEmbedding
+  type SpeakerProfileWithEmbedding,
+  type SpeakerTurnRow
 } from "./repository-helpers.js"
 
 export interface UpsertMediaInput {
@@ -59,6 +63,9 @@ export interface UpsertMediaInput {
   videoCodec?: string | null
   audioCodec?: string | null
 }
+
+/** Unknown (NULL) until a probe has filled in the container. */
+const hasAudioColumn = "CASE WHEN container IS NULL THEN NULL ELSE audio_codec IS NOT NULL END AS has_audio"
 
 export interface NewTranscriptSegment {
   startMs: number
@@ -96,13 +103,25 @@ export interface SearchChunkForEmbedding {
   searchPhrasesJson: string
 }
 
+/** False when the vector extension could not be loaded. Full-text search works without it. */
+function canReadVectors(db: Database.Database): boolean {
+  try {
+    db.prepare("SELECT chunk_id FROM search_chunk_vectors LIMIT 0")
+    return true
+  } catch {
+    return false
+  }
+}
+
 export class Repository {
   private readonly jobs: JobRepository
   private readonly search: SearchRepository
+  private readonly hasVectors: boolean
 
   constructor(private readonly db: Database.Database) {
     this.jobs = new JobRepository(db)
     this.search = new SearchRepository(db)
+    this.hasVectors = canReadVectors(db)
   }
 
   addSourceFolder(path: string, canonicalPath: string, publishSharedMetadata = false): SourceFolder {
@@ -159,41 +178,54 @@ export class Repository {
 
   removeSourceFolder(id: string): void {
     this.getSourceFolder(id)
-    const affectedProfiles = this.db.prepare(
-      `SELECT DISTINCT ms.profile_id
-       FROM media_speakers ms
-       JOIN media_assets ma ON ma.id = ms.media_id
-       WHERE ma.source_folder_id = ? AND ms.profile_id IS NOT NULL`
-    ).all(id) as Array<{ profile_id: string }>
-    const chunkRows = this.db.prepare(
-      `SELECT sc.id
-       FROM search_chunks sc
-       JOIN media_assets ma ON ma.id = sc.media_id
-       WHERE ma.source_folder_id = ?`
-    ).all(id) as Array<{ id: number }>
-    const vectorTable = this.db.prepare(
-      "SELECT 1 FROM sqlite_master WHERE name = 'search_chunk_vectors'"
-    ).get() as { 1: number } | undefined
-    const removeVector = vectorTable ? this.db.prepare("DELETE FROM search_chunk_vectors WHERE chunk_id = ?") : null
-    const removeFts = this.db.prepare("DELETE FROM search_chunks_fts WHERE chunk_id = ?")
     this.db.transaction(() => {
-      for (const row of chunkRows) {
-        removeVector?.run(row.id)
-        removeFts.run(row.id)
-      }
+      this.handOverSharedMedia(id)
+      const affectedProfiles = this.db.prepare(
+        `SELECT DISTINCT ms.profile_id
+         FROM media_speakers ms
+         JOIN media_assets ma ON ma.id = ms.media_id
+         WHERE ma.source_folder_id = ? AND ms.profile_id IS NOT NULL`
+      ).all(id) as Array<{ profile_id: string }>
+      this.deleteChunks("source_folder_id", id)
       this.db.prepare("DELETE FROM source_folders WHERE id = ?").run(id)
       for (const profile of affectedProfiles) this.recomputeSpeakerProfile(profile.profile_id)
     })()
   }
 
+  /** Videos that another source also contains move there, so their transcripts survive the removal. */
+  private handOverSharedMedia(sourceFolderId: string): void {
+    const others = this.db.prepare(
+      "SELECT id, canonical_path FROM source_folders WHERE id <> ? ORDER BY length(canonical_path) DESC"
+    ).all(sourceFolderId) as Array<{ id: string; canonical_path: string }>
+    const move = this.db.prepare(
+      `UPDATE media_assets
+       SET source_folder_id = @receiver, relative_path = substr(canonical_path, length(@root) + 1)
+       WHERE source_folder_id = @removed AND substr(canonical_path, 1, length(@root)) = @root`
+    )
+    for (const other of others) {
+      const root = other.canonical_path.endsWith(sep) ? other.canonical_path : other.canonical_path + sep
+      move.run({ receiver: other.id, removed: sourceFolderId, root })
+    }
+  }
+
+  /** One statement per table, because every delete from the full-text index scans all of it. */
+  private deleteChunks(mediaColumn: "id" | "source_folder_id", value: string): void {
+    // A first import has nothing to replace. Avoid scanning the entire FTS table for every new video.
+    if (mediaColumn === "id" && !this.db.prepare("SELECT 1 FROM search_chunks WHERE media_id = ? LIMIT 1").get(value)) return
+    const chunkIds = `SELECT id FROM search_chunks WHERE media_id IN (SELECT id FROM media_assets WHERE ${mediaColumn} = ?)`
+    this.db.prepare(`DELETE FROM search_chunks_fts WHERE chunk_id IN (${chunkIds})`).run(value)
+    if (this.hasVectors) this.db.prepare(`DELETE FROM search_chunk_vectors WHERE chunk_id IN (${chunkIds})`).run(value)
+    this.db.prepare(`DELETE FROM search_chunks WHERE id IN (${chunkIds})`).run(value)
+  }
+
   upsertMedia(input: UpsertMediaInput): MediaAsset {
     const existing = this.db.prepare(
-      `SELECT id, quick_fingerprint FROM media_assets
+      `SELECT id, quick_fingerprint, availability FROM media_assets
        WHERE canonical_path = ? OR (quick_fingerprint = ? AND availability = 'missing')
        ORDER BY canonical_path = ? DESC
        LIMIT 1`
     ).get(input.canonicalPath, input.quickFingerprint, input.canonicalPath) as
-      | { id: string; quick_fingerprint: string }
+      | { id: string; quick_fingerprint: string; availability: MediaAsset["availability"] }
       | undefined
     const id = existing?.id ?? input.id ?? randomUUID()
     const contentChanged = Boolean(existing && existing.quick_fingerprint !== input.quickFingerprint)
@@ -243,19 +275,13 @@ export class Repository {
       now
     )
     if (contentChanged) this.invalidateMediaContent(id)
+    else if (existing?.availability === "missing") this.jobs.retryFailedJobs(id)
     return this.getMedia(id)
   }
 
   private invalidateMediaContent(mediaId: string): void {
-    const chunks = this.db.prepare("SELECT id FROM search_chunks WHERE media_id = ?").all(mediaId) as Array<{ id: number }>
-    const removeVector = this.db.prepare("DELETE FROM search_chunk_vectors WHERE chunk_id = ?")
-    const removeFts = this.db.prepare("DELETE FROM search_chunks_fts WHERE chunk_id = ?")
     this.db.transaction(() => {
-      for (const chunk of chunks) {
-        removeVector.run(chunk.id)
-        removeFts.run(chunk.id)
-      }
-      this.db.prepare("DELETE FROM search_chunks WHERE media_id = ?").run(mediaId)
+      this.deleteChunks("id", mediaId)
       this.db.prepare("DELETE FROM transcript_segments WHERE media_id = ?").run(mediaId)
       this.db.prepare("DELETE FROM subtitle_tracks WHERE media_id = ?").run(mediaId)
       this.db.prepare("DELETE FROM processing_artifacts WHERE media_id = ?").run(mediaId)
@@ -298,7 +324,7 @@ export class Repository {
     const row = this.db.prepare(
       `SELECT id, source_folder_id, display_name, relative_path, duration_ms,
               size_bytes, created_at_ms, modified_at_ms, quick_fingerprint, availability,
-              highest_completed_stage
+              highest_completed_stage, ${hasAudioColumn}
        FROM media_assets WHERE id = ?`
     ).get(id) as MediaRow | undefined
     if (!row) throw new Error(`Unknown media asset: ${id}`)
@@ -306,10 +332,15 @@ export class Repository {
   }
 
   getMediaPath(id: string): string | null {
+    if (youtubeId(id)) return null
     const row = this.db.prepare(
       "SELECT canonical_path, availability FROM media_assets WHERE id = ?"
     ).get(id) as { canonical_path: string; availability: string } | undefined
     return row?.availability === "available" ? row.canonical_path : null
+  }
+
+  hasMedia(id: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM media_assets WHERE id = ?").get(id)
   }
 
   listMedia(input: { sourceFolderId?: string | undefined; offset: number; limit: number }): MediaAsset[] {
@@ -320,12 +351,26 @@ export class Repository {
     const rows = this.db.prepare(
       `SELECT id, source_folder_id, display_name, relative_path, duration_ms,
               size_bytes, created_at_ms, modified_at_ms, quick_fingerprint, availability,
-              highest_completed_stage
+              highest_completed_stage, ${hasAudioColumn}
        FROM media_assets ${condition}
        ORDER BY created_at_ms DESC, modified_at_ms DESC
        LIMIT ? OFFSET ?`
     ).all(...params) as MediaRow[]
     return rows.map(mapMedia)
+  }
+
+  /** For a file that turned out to be gone while it was being processed. A scan finds it again. */
+  markMediaMissing(mediaId: string): void {
+    this.db.prepare("UPDATE media_assets SET availability = 'missing', updated_at_ms = ? WHERE id = ?").run(Date.now(), mediaId)
+  }
+
+  /** Entries with the same content as a file that has none of its own yet. */
+  findSameMediaElsewhere(canonicalPath: string, quickFingerprint: string): Array<{ id: string; path: string }> {
+    return this.db.prepare(
+      `SELECT id, canonical_path AS path FROM media_assets
+       WHERE quick_fingerprint = ? AND availability = 'available'
+         AND NOT EXISTS (SELECT 1 FROM media_assets WHERE canonical_path = ?)`
+    ).all(quickFingerprint, canonicalPath) as Array<{ id: string; path: string }>
   }
 
   markMissingExcept(sourceFolderId: string, canonicalPaths: string[]): void {
@@ -378,34 +423,26 @@ export class Repository {
   }
 
   getTranscript(mediaId: string): TranscriptSegment[] {
-    return this.db.prepare(
-      `SELECT ts.id, ts.media_id, ts.start_ms, ts.end_ms, ts.text, ts.source, ts.confidence,
-              (
-                SELECT st.media_speaker_id
-                FROM speaker_turns st
-                WHERE st.media_id = ts.media_id
-                  AND st.end_ms > ts.start_ms
-                  AND st.start_ms < ts.end_ms
-                ORDER BY MIN(st.end_ms, ts.end_ms) - MAX(st.start_ms, ts.start_ms) DESC
-                LIMIT 1
-              ) AS media_speaker_id
-       FROM transcript_segments ts WHERE ts.media_id = ? ORDER BY ts.start_ms`
-    ).all(mediaId).map((row) => {
-      const item = row as {
-        id: number; media_id: string; start_ms: number; end_ms: number; text: string;
-        source: TranscriptSource; confidence: number | null; media_speaker_id: number | null
-      }
-      return {
-        id: item.id,
-        mediaId: item.media_id,
-        startMs: item.start_ms,
-        endMs: item.end_ms,
-        text: item.text,
-        source: item.source,
-        confidence: item.confidence,
-        mediaSpeakerId: item.media_speaker_id
-      }
-    })
+    const segments = this.db.prepare(
+      `SELECT id, start_ms, end_ms, text, source, confidence
+       FROM transcript_segments WHERE media_id = ? ORDER BY start_ms`
+    ).all(mediaId) as Array<{
+      id: number; start_ms: number; end_ms: number; text: string; source: TranscriptSource; confidence: number | null
+    }>
+    const turns = this.db.prepare(
+      "SELECT media_speaker_id, start_ms, end_ms FROM speaker_turns WHERE media_id = ? ORDER BY start_ms, end_ms"
+    ).all(mediaId) as SpeakerTurnRow[]
+    const speakers = assignSpeakers(segments, turns)
+    return segments.map((segment, index) => ({
+      id: segment.id,
+      mediaId,
+      startMs: segment.start_ms,
+      endMs: segment.end_ms,
+      text: segment.text,
+      source: segment.source,
+      confidence: segment.confidence,
+      mediaSpeakerId: speakers[index]!
+    }))
   }
 
   replaceSpeakerDiarization(
@@ -513,37 +550,7 @@ export class Repository {
     const rows = this.db.prepare(
       `SELECT ms.id, ms.media_id, ms.diarization_label, ms.embedding,
               ms.speech_ms, ms.turn_count, ms.first_start_ms,
-              ma.display_name AS media_title, ma.relative_path, ma.created_at_ms,
-              COALESCE((
-                SELECT sample_turn.start_ms
-                FROM speaker_turns sample_turn
-                JOIN transcript_segments ts ON ts.media_id = sample_turn.media_id
-                  AND ts.end_ms > sample_turn.start_ms
-                  AND ts.start_ms < sample_turn.end_ms
-                WHERE sample_turn.media_speaker_id = ms.id
-                ORDER BY sample_turn.start_ms, ts.start_ms
-                LIMIT 1
-              ), ms.first_start_ms) AS sample_start_ms,
-              COALESCE((
-                SELECT sample_turn.end_ms
-                FROM speaker_turns sample_turn
-                JOIN transcript_segments ts ON ts.media_id = sample_turn.media_id
-                  AND ts.end_ms > sample_turn.start_ms
-                  AND ts.start_ms < sample_turn.end_ms
-                WHERE sample_turn.media_speaker_id = ms.id
-                ORDER BY sample_turn.start_ms, ts.start_ms
-                LIMIT 1
-              ), ms.first_start_ms + MAX(1, MIN(ms.speech_ms, 12000))) AS sample_end_ms,
-              (
-                SELECT ts.text
-                FROM speaker_turns sample_turn
-                JOIN transcript_segments ts ON ts.media_id = sample_turn.media_id
-                  AND ts.end_ms > sample_turn.start_ms
-                  AND ts.start_ms < sample_turn.end_ms
-                WHERE sample_turn.media_speaker_id = ms.id
-                ORDER BY sample_turn.start_ms, ts.start_ms
-                LIMIT 1
-              ) AS sample_text
+              ma.display_name AS media_title, ma.relative_path, ma.created_at_ms
        FROM media_speakers ms
        JOIN media_assets ma ON ma.id = ms.media_id
        WHERE ms.profile_id IS NULL AND ma.availability = 'available'
@@ -552,11 +559,21 @@ export class Repository {
     ).all(Math.max(1, Math.min(500, limit))) as Array<{
       id: number; media_id: string; diarization_label: string; embedding: Buffer;
       speech_ms: number; turn_count: number; first_start_ms: number;
-      media_title: string; relative_path: string; created_at_ms: number;
-      sample_start_ms: number; sample_end_ms: number; sample_text: string | null
+      media_title: string; relative_path: string; created_at_ms: number
     }>
+    const firstTranscribedTurn = this.db.prepare(
+      `SELECT turn.start_ms, turn.end_ms, ts.text
+       FROM speaker_turns turn
+       JOIN transcript_segments ts ON ts.media_id = turn.media_id
+         AND ts.end_ms > turn.start_ms
+         AND ts.start_ms < turn.end_ms
+       WHERE turn.media_id = ? AND turn.media_speaker_id = ?
+       ORDER BY turn.start_ms, ts.start_ms
+       LIMIT 1`
+    )
     const items = rows.map((row) => {
       const suggestion = bestSuggestion(bufferToEmbedding(row.embedding), candidates, 0.72)
+      const sample = firstTranscribedTurn.get(row.media_id, row.id) as { start_ms: number; end_ms: number; text: string } | undefined
       return {
         id: row.id,
         mediaId: row.media_id,
@@ -571,9 +588,9 @@ export class Repository {
         mediaTitle: row.media_title,
         relativePath: row.relative_path,
         mediaCreatedAtMs: row.created_at_ms,
-        sampleStartMs: row.sample_start_ms,
-        sampleEndMs: row.sample_end_ms,
-        sampleText: row.sample_text
+        sampleStartMs: sample?.start_ms ?? row.first_start_ms,
+        sampleEndMs: sample?.end_ms ?? row.first_start_ms + Math.max(1, Math.min(row.speech_ms, 12_000)),
+        sampleText: sample?.text ?? null
       }
     }).sort((left, right) =>
       Number(Boolean(right.suggestedProfileId)) - Number(Boolean(left.suggestedProfileId)) ||
@@ -593,6 +610,7 @@ export class Repository {
   createSpeakerProfile(mediaSpeakerId: number, name: string): SpeakerProfile {
     const id = randomUUID()
     const now = Date.now()
+    this.assertSpeakerNameIsFree(name.trim())
     this.db.transaction(() => {
       this.db.prepare(
         `INSERT INTO speaker_profiles(id, name, sample_count, created_at_ms, updated_at_ms)
@@ -615,11 +633,19 @@ export class Repository {
   }
 
   renameSpeakerProfile(profileId: string, name: string): SpeakerProfile {
+    this.assertSpeakerNameIsFree(name.trim(), profileId)
     const result = this.db.prepare(
       "UPDATE speaker_profiles SET name = ?, updated_at_ms = ? WHERE id = ?"
     ).run(name.trim(), Date.now(), profileId)
     if (result.changes !== 1) throw new Error(`Unknown speaker profile: ${profileId}`)
     return this.getSpeakerProfile(profileId)
+  }
+
+  private assertSpeakerNameIsFree(name: string, ownerId = ""): void {
+    const existing = this.db.prepare("SELECT name FROM speaker_profiles WHERE name = ? AND id <> ?").get(name, ownerId) as
+      | { name: string }
+      | undefined
+    if (existing) throw new Error(`There’s already a speaker named ${existing.name}`)
   }
 
   private getSpeakerProfile(profileId: string): SpeakerProfile {
@@ -667,11 +693,11 @@ export class Repository {
     return row?.transcript_version ?? null
   }
 
+  setTranscriptVersion(mediaId: string, version: string): void {
+    this.db.prepare("UPDATE transcript_segments SET transcript_version = ? WHERE media_id = ?").run(version, mediaId)
+  }
+
   replaceChunks(mediaId: string, version: string, chunks: NewSearchChunk[]): void {
-    const existing = this.db.prepare("SELECT id FROM search_chunks WHERE media_id = ?").all(mediaId) as Array<{ id: number }>
-    const removeVector = this.db.prepare("DELETE FROM search_chunk_vectors WHERE chunk_id = ?")
-    const removeFts = this.db.prepare("DELETE FROM search_chunks_fts WHERE chunk_id = ?")
-    const removeChunks = this.db.prepare("DELETE FROM search_chunks WHERE media_id = ?")
     const insertChunk = this.db.prepare(
       `INSERT INTO search_chunks(media_id, start_ms, end_ms, transcript, chunk_version)
        VALUES (?, ?, ?, ?, ?)`
@@ -681,11 +707,7 @@ export class Repository {
        SELECT ?, display_name, ?, '', '' FROM media_assets WHERE id = ?`
     )
     this.db.transaction(() => {
-      for (const row of existing) {
-        removeVector.run(row.id)
-        removeFts.run(row.id)
-      }
-      removeChunks.run(mediaId)
+      this.deleteChunks("id", mediaId)
       for (const chunk of chunks) {
         const result = insertChunk.run(mediaId, chunk.startMs, chunk.endMs, chunk.transcript, version)
         insertFts.run(Number(result.lastInsertRowid), chunk.transcript, mediaId)
@@ -696,11 +718,12 @@ export class Repository {
     })()
   }
 
+  /** The transcript lines a search chunk is made of. */
   getTranscriptSegmentsInRange(mediaId: string, startMs: number, endMs: number): Array<Pick<TranscriptSegment, "startMs" | "endMs" | "text">> {
     return this.db.prepare(
       `SELECT start_ms, end_ms, text
        FROM transcript_segments
-       WHERE media_id = ? AND end_ms >= ? AND start_ms <= ?
+       WHERE media_id = ? AND start_ms >= ? AND start_ms < ?
        ORDER BY start_ms`
     ).all(mediaId, startMs, endMs).map((row) => {
       const item = row as { start_ms: number; end_ms: number; text: string }
@@ -717,10 +740,6 @@ export class Repository {
 
   replaceChunksWithTopics(mediaId: string, chunks: NewTopicSearchChunk[], enrichmentVersion: string): void {
     if (chunks.length === 0) throw new Error("At least one topic is required")
-    const existing = this.db.prepare("SELECT id FROM search_chunks WHERE media_id = ?").all(mediaId) as Array<{ id: number }>
-    const removeVector = this.db.prepare("DELETE FROM search_chunk_vectors WHERE chunk_id = ?")
-    const removeFts = this.db.prepare("DELETE FROM search_chunks_fts WHERE chunk_id = ?")
-    const removeChunks = this.db.prepare("DELETE FROM search_chunks WHERE media_id = ?")
     const insertChunk = this.db.prepare(
       `INSERT INTO search_chunks(
          media_id, start_ms, end_ms, transcript, summary, entities_json, events_json,
@@ -732,11 +751,7 @@ export class Repository {
        SELECT ?, display_name, ?, ?, ? FROM media_assets WHERE id = ?`
     )
     this.db.transaction(() => {
-      for (const row of existing) {
-        removeVector.run(row.id)
-        removeFts.run(row.id)
-      }
-      removeChunks.run(mediaId)
+      this.deleteChunks("id", mediaId)
       for (const chunk of chunks) {
         const result = insertChunk.run(
           mediaId,
@@ -765,11 +780,30 @@ export class Repository {
     return (this.db.prepare("SELECT COUNT(*) AS count FROM search_chunks").get() as { count: number }).count
   }
 
-  getChunksForEmbedding(mediaId: string): SearchChunkForEmbedding[] {
+  /** Count available passages, including partially indexed videos, independently of the job list limit. */
+  meaningCoverage(version: string): NonNullable<LibraryStats["meaning"]> {
+    const counts = this.db.prepare(`SELECT COUNT(*) total, COUNT(CASE WHEN embedding_version = ? THEN 1 END) ready
+      FROM search_chunks sc JOIN media_assets ma ON ma.id = sc.media_id WHERE ma.availability = 'available'`
+    ).get(version) as { ready: number; total: number }
+    return { ...counts, available: this.hasVectors }
+  }
+
+  countSemanticChunks(includeMissing: boolean, after?: number, before?: number, ids?: string[]): number {
+    return this.hasVectors ? this.search.countSemanticChunks(includeMissing, after, before, ids) : 0
+  }
+
+  /** Repair interrupted or lost vector indexes before reconciling the queue. */
+  repairEmbeddingCoverage(): number {
+    if (!this.hasVectors) return 0
+    return this.db.prepare(`UPDATE search_chunks SET embedding_version = NULL
+      WHERE embedding_version IS NOT NULL AND id NOT IN (SELECT chunk_id FROM search_chunk_vectors)`).run().changes
+  }
+
+  getChunksForEmbedding(mediaId: string, version?: string): SearchChunkForEmbedding[] {
     return this.db.prepare(
       `SELECT id, media_id, transcript, summary, entities_json, events_json, aliases_json, search_phrases_json
-       FROM search_chunks WHERE media_id = ? ORDER BY start_ms`
-    ).all(mediaId).map((row) => {
+       FROM search_chunks WHERE media_id = ? AND (@version IS NULL OR embedding_version IS NOT @version) ORDER BY start_ms`
+    ).all(mediaId, { version: version ?? null }).map((row) => {
       const item = row as {
         id: number; media_id: string; transcript: string; summary: string | null;
         entities_json: string; events_json: string; aliases_json: string; search_phrases_json: string
@@ -787,13 +821,9 @@ export class Repository {
     })
   }
 
-  areCurrentChunks(mediaId: string, chunkIds: number[]): boolean {
-    const current = this.db.prepare(
-      "SELECT id FROM search_chunks WHERE media_id = ? ORDER BY id"
-    ).all(mediaId) as Array<{ id: number }>
-    if (current.length !== chunkIds.length) return false
-    const expected = [...chunkIds].sort((left, right) => left - right)
-    return current.every((chunk, index) => chunk.id === expected[index])
+  /** Replacing a transcript or its topics always creates new autoincrement IDs. */
+  isCurrentChunk(mediaId: string, id: number): boolean {
+    return !!this.db.prepare("SELECT 1 FROM search_chunks WHERE id = ? AND media_id = ?").get(id, mediaId)
   }
 
   storeEmbeddings(items: Array<{ chunkId: number; embedding: Float32Array }>, version: string): void {
@@ -854,72 +884,15 @@ export class Repository {
     }))
   }
 
-  applyEnrichments(mediaId: string, enrichments: EnrichedChunk[], version: string): void {
-    const update = this.db.prepare(
-      `UPDATE search_chunks SET summary = ?, entities_json = ?, events_json = ?, aliases_json = ?,
-                                search_phrases_json = ?, enrichment_confidence = ?, enrichment_version = ?,
-                                embedding_version = NULL
-       WHERE id = ? AND media_id = ?`
-    )
-    const removeVector = this.db.prepare("DELETE FROM search_chunk_vectors WHERE chunk_id = ?")
-    const removeFts = this.db.prepare("DELETE FROM search_chunks_fts WHERE chunk_id = ?")
-    const insertFts = this.db.prepare(
-      `INSERT INTO search_chunks_fts(chunk_id, title, transcript, summary, tags)
-       SELECT sc.id, ma.display_name, sc.transcript, COALESCE(sc.summary, ''), ?
-       FROM search_chunks sc JOIN media_assets ma ON ma.id = sc.media_id
-       WHERE sc.id = ? AND sc.media_id = ?`
-    )
-    this.db.transaction(() => {
-      for (const enrichment of enrichments) {
-        const entities = JSON.stringify(enrichment.entities)
-        const events = JSON.stringify(enrichment.events)
-        const aliases = JSON.stringify(enrichment.aliases)
-        const phrases = JSON.stringify(enrichment.searchPhrases)
-        const result = update.run(
-          enrichment.summary,
-          entities,
-          events,
-          aliases,
-          phrases,
-          enrichment.confidence,
-          version,
-          enrichment.chunkId,
-          mediaId
-        )
-        if (result.changes !== 1) throw new Error(`Enrichment referenced an unknown chunk: ${enrichment.chunkId}`)
-        removeVector.run(enrichment.chunkId)
-        const tags = [
-          ...enrichment.entities.flatMap((entity) => [entity.name, entity.type]),
-          ...enrichment.events.flatMap((event) => [event.type, event.subject ?? "", event.object ?? ""]),
-          ...enrichment.aliases,
-          ...enrichment.searchPhrases
-        ].filter(Boolean).join(" ")
-        removeFts.run(enrichment.chunkId)
-        insertFts.run(tags, enrichment.chunkId, mediaId)
-      }
-    })()
-  }
-
-  requeueJob(mediaId: string, stage: JobStage, priority = 0): Job {
-    const existing = this.db.prepare("SELECT id FROM jobs WHERE media_id = ? AND stage = ?").get(mediaId, stage) as
-      | { id: string }
-      | undefined
-    if (!existing) return this.enqueueJob(mediaId, stage, priority)
-    this.db.prepare(
-      `UPDATE jobs SET status = 'queued', priority = MAX(priority, ?), progress = 0,
-                       error = NULL, updated_at_ms = ? WHERE id = ?`
-    ).run(priority, Date.now(), existing.id)
-    return this.getJob(existing.id)
-  }
-
   semanticSearch(embedding: Float32Array, includeMissing: boolean, limit: number, createdAfterMs?: number, createdBeforeMs?: number, mediaIds?: string[]): LexicalHitRow[] {
-    return this.search.semanticSearch(embedding, includeMissing, limit, createdAfterMs, createdBeforeMs, mediaIds)
+    return this.hasVectors ? this.search.semanticSearch(embedding, includeMissing, limit, createdAfterMs, createdBeforeMs, mediaIds) : []
   }
 
   lexicalSearch(ftsQuery: string, includeMissing: boolean, limit: number, createdAfterMs?: number, createdBeforeMs?: number, mediaIds?: string[]): LexicalHitRow[] {
     return this.search.lexicalSearch(ftsQuery, includeMissing, limit, createdAfterMs, createdBeforeMs, mediaIds)
   }
 
+  requeueJob(mediaId: string, stage: JobStage, priority = 0): Job { return this.jobs.requeueJob(mediaId, stage, priority) }
   enqueueJob(mediaId: string | null, stage: JobStage, priority = 0): Job { return this.jobs.enqueueJob(mediaId, stage, priority) }
   isEnrichmentComplete(mediaId: string, requiredVersion?: string): boolean { return this.jobs.isEnrichmentComplete(mediaId, requiredVersion) }
   getTopicsForSharing(mediaId: string): { enrichmentVersion: string; topics: SharedTranscriptTopic[] } | null { return this.jobs.getTopicsForSharing(mediaId) }
@@ -931,12 +904,12 @@ export class Repository {
   getMediaJob(mediaId: string, stage: JobStage): Job | null { return this.jobs.getMediaJob(mediaId, stage) }
   listJobs(limit = 500): Job[] { return this.jobs.listJobs(limit) }
   claimNextJob(allowedStages?: JobStage[]): Job | null { return this.jobs.claimNextJob(allowedStages) }
-  updateJob(id: string, update: { status?: Job["status"]; progress?: number; error?: string | null }): Job { return this.jobs.updateJob(id, update) }
+  updateJob(id: string, update: { status?: Job["status"]; progress?: number; error?: string | null }): Job | null { return this.jobs.updateJob(id, update) }
   retryJob(id: string): Job { return this.jobs.retryJob(id) }
   cancelJob(mediaId: string, stage: JobStage): void { this.jobs.cancelJob(mediaId, stage) }
   recoverRunningJobs(): number { return this.jobs.recoverRunningJobs() }
-  pauseAllJobs(): void { this.jobs.pauseAllJobs() }
-  resumeAllJobs(): void { this.jobs.resumeAllJobs() }
+  getProcessingState(): ProcessingState { return this.jobs.getProcessingState() }
+  setProcessingState(state: ProcessingState): void { this.jobs.setProcessingState(state) }
   getResourceMode(): ResourceMode { return this.jobs.getResourceMode() }
   setResourceMode(mode: ResourceMode): void { this.jobs.setResourceMode(mode) }
   getClipOutputFolder(): string | null { return this.jobs.getClipOutputFolder() }

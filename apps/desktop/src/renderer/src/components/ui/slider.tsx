@@ -1,63 +1,16 @@
-"use client"
-
-import * as React from "react"
 import { Slider as SliderPrimitive } from "radix-ui"
-
 import { cn } from "@/lib/utils"
 
-function Slider({
-  className,
-  defaultValue,
-  value,
-  min = 0,
-  max = 100,
-  ...props
-}: React.ComponentProps<typeof SliderPrimitive.Root>) {
-  const _values = React.useMemo(
-    () =>
-      Array.isArray(value)
-        ? value
-        : Array.isArray(defaultValue)
-          ? defaultValue
-          : [min, max],
-    [value, defaultValue, min, max]
-  )
-
+/** Pass thumbLabels when there is more than one thumb, so each can be told apart. */
+export function Slider({ className, value, min = 0, max = 100, thumbLabels, "aria-label": label, ...props }: React.ComponentProps<typeof SliderPrimitive.Root> & { value: number[]; thumbLabels?: string[] }): React.JSX.Element {
   return (
-    <SliderPrimitive.Root
-      data-slot="slider"
-      {...(defaultValue === undefined ? {} : { defaultValue })}
-      {...(value === undefined ? {} : { value })}
-      min={min}
-      max={max}
-      className={cn(
-        "relative flex w-full touch-none items-center select-none data-[disabled]:opacity-50 data-[orientation=vertical]:h-full data-[orientation=vertical]:min-h-44 data-[orientation=vertical]:w-auto data-[orientation=vertical]:flex-col",
-        className
-      )}
-      {...props}
-    >
-      <SliderPrimitive.Track
-        data-slot="slider-track"
-        className={cn(
-          "relative grow overflow-hidden rounded-full bg-muted data-[orientation=horizontal]:h-1.5 data-[orientation=horizontal]:w-full data-[orientation=vertical]:h-full data-[orientation=vertical]:w-1.5"
-        )}
-      >
-        <SliderPrimitive.Range
-          data-slot="slider-range"
-          className={cn(
-            "absolute bg-primary data-[orientation=horizontal]:h-full data-[orientation=vertical]:w-full"
-          )}
-        />
+    <SliderPrimitive.Root data-slot="slider" value={value} min={min} max={max} className={cn("no-drag relative flex h-5 w-full touch-none items-center select-none data-[disabled]:opacity-45", className)} {...props}>
+      <SliderPrimitive.Track data-slot="slider-track" className="relative h-1 w-full grow overflow-hidden rounded-full bg-selected">
+        <SliderPrimitive.Range data-slot="slider-range" className="absolute h-full bg-foreground" />
       </SliderPrimitive.Track>
-      {Array.from({ length: _values.length }, (_, index) => (
-        <SliderPrimitive.Thumb
-          data-slot="slider-thumb"
-          key={index}
-          className="block size-4 shrink-0 rounded-full border border-primary bg-white shadow-sm ring-ring/50 transition-[color,box-shadow] hover:ring-4 focus-visible:ring-4 focus-visible:outline-hidden disabled:pointer-events-none disabled:opacity-50"
-        />
+      {value.map((_, index) => (
+        <SliderPrimitive.Thumb key={index} data-slot="slider-thumb" aria-label={thumbLabels?.[index] ?? label} className="block size-4 cursor-grab rounded-full border-2 border-foreground bg-card shadow-raised active:cursor-grabbing" />
       ))}
     </SliderPrimitive.Root>
   )
 }
-
-export { Slider }

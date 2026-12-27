@@ -1,6 +1,6 @@
 {
   "name": "vod-search",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.15.1",
@@ -8,11 +8,12 @@
     "dev": "pnpm --filter @vod-search/desktop dev",
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
-    "test": "vitest run",
+    "test": "node scripts/run-tests.mjs run",
     "test:search:hybrid": "pnpm --filter @vod-search/desktop exec electron ../../scripts/evaluate-live-hybrid-search.cjs",
     "test:search:live": "pnpm --filter @vod-search/desktop exec electron ../../scripts/evaluate-live-search.cjs",
     "test:ingestion": "pnpm --filter @vod-search/desktop exec electron ../../scripts/smoke-ingestion.cjs",
-    "test:watch": "vitest",
+    "benchmark:ingestion": "pnpm --filter @vod-search/desktop exec electron ../../scripts/smoke-ingestion.cjs --benchmark",
+    "test:watch": "node scripts/run-tests.mjs",
     "prepare:runtimes:win": "tsx scripts/fetch-windows-runtimes.ts",
     "package:win": "pnpm prepare:runtimes:win && pnpm --filter @vod-search/desktop package:win",
     "release:win": "pnpm prepare:runtimes:win && pnpm --filter @vod-search/desktop release:win"

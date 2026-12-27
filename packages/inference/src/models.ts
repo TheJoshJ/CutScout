@@ -5,6 +5,7 @@ import { dirname, join } from "node:path"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import type { ModelInstallation, ModelRole } from "@vod-search/contracts"
+import { explainError, runProcess } from "./process.js"
 
 export interface ModelFileManifest {
   path: string
@@ -21,6 +22,8 @@ export interface ModelPackageManifest {
   license: string
   licenseUrl: string
   files: ModelFileManifest[]
+  /** A pinned runtime ZIP replaces its download with these files once verified. */
+  unpack?: Array<{ path: string; sizeBytes: number }>
 }
 
 const whisperRevision = "5359861c739e955e79d9a303bcbc70fb988958b1"
@@ -95,6 +98,9 @@ interface InstalledMarker {
   files: Array<{ path: string; sha256: string }>
 }
 
+/** Every progress notification makes the interface reload its list of downloads. */
+const progressIntervalMs = 500
+
 export class ModelManager {
   private readonly active = new Map<string, { controller: AbortController; bytesDownloaded: number; error: string | null }>()
 
@@ -121,9 +127,7 @@ export class ModelManager {
         }
       }
       const installPath = this.packagePath(manifest)
-      const marker = await readMarker(join(installPath, "installed.json"))
-      const installed = marker?.id === manifest.id && marker.version === manifest.version &&
-        marker.files.length === manifest.files.length
+      const installed = await isInstalled(installPath, manifest)
       return {
         modelId: manifest.id,
         version: manifest.version,
@@ -151,14 +155,36 @@ export class ModelManager {
     try {
       const destinationRoot = this.packagePath(manifest)
       await mkdir(destinationRoot, { recursive: true })
+      if (manifest.unpack) {
+        // Reinstalling a damaged runtime must invalidate its old marker, even if cancelled mid-extraction.
+        if (await isInstalled(destinationRoot, manifest)) {
+          this.active.delete(modelId)
+          this.onChanged?.()
+          return
+        }
+        await rm(join(destinationRoot, "installed.json"), { force: true })
+      }
+      let finishedBytes = 0
+      let notifiedAt = 0
       for (const file of manifest.files) {
         const destination = join(destinationRoot, file.path)
         await downloadVerifiedFile(file, destination, controller.signal, (completed) => {
-          state.bytesDownloaded = completed + manifest.files
-            .slice(0, manifest.files.indexOf(file))
-            .reduce((total, previous) => total + previous.sizeBytes, 0)
+          state.bytesDownloaded = finishedBytes + completed
+          if (Date.now() - notifiedAt < progressIntervalMs) return
+          notifiedAt = Date.now()
           this.onChanged?.()
         })
+        finishedBytes += file.sizeBytes
+      }
+      if (manifest.unpack) {
+        const archive = join(destinationRoot, manifest.files[0]!.path)
+        if (!process.env.SystemRoot) throw new Error("The Windows system folder is unavailable.")
+        const tar = join(process.env.SystemRoot, "System32", "tar.exe")
+        // Only the pinned ZIP can reach this point. Never run a partially extracted executable.
+        await runProcess(tar, ["-xf", archive, "-C", destinationRoot, ...manifest.unpack.map((file) => file.path)], { signal: controller.signal })
+        controller.signal.throwIfAborted()
+        if (!await hasAllFiles(destinationRoot, manifest)) throw new Error("Incomplete speech runtime")
+        await rm(archive)
       }
       const marker: InstalledMarker = {
         id: manifest.id,
@@ -174,9 +200,10 @@ export class ModelManager {
         this.onChanged?.()
         return
       }
-      state.error = error instanceof Error ? error.message : String(error)
+      const failure = explainError(`${manifest.displayName} could not be downloaded. Check your connection and free disk space, then try again.`, error)
+      state.error = failure.message
       this.onChanged?.()
-      throw error
+      throw failure
     }
   }
 
@@ -195,12 +222,17 @@ export class ModelManager {
   }
 }
 
+/** Picks up where an earlier attempt stopped, up to and including the final check. */
 export async function downloadVerifiedFile(
   manifest: ModelFileManifest,
   destination: string,
   signal: AbortSignal,
   onProgress?: ((bytesDownloaded: number) => void) | undefined
 ): Promise<void> {
+  if (await fileSize(destination) === manifest.sizeBytes && await sha256File(destination) === manifest.sha256.toLowerCase()) {
+    onProgress?.(manifest.sizeBytes)
+    return
+  }
   await mkdir(dirname(destination), { recursive: true })
   const partialPath = `${destination}.partial`
   let offset = await fileSize(partialPath)
@@ -209,27 +241,25 @@ export async function downloadVerifiedFile(
     offset = 0
   }
 
-  const response = await fetch(manifest.url, {
-    ...(offset > 0 ? { headers: { Range: `bytes=${offset}-` } } : {}),
-    signal
-  })
-  if (!response.ok || !response.body) throw new Error(`Model download failed with HTTP ${response.status}`)
-  if (offset > 0 && response.status !== 206) {
-    await rm(partialPath, { force: true })
-    return downloadVerifiedFile(manifest, destination, signal, onProgress)
+  if (offset < manifest.sizeBytes) {
+    const response = await fetch(manifest.url, {
+      ...(offset > 0 ? { headers: { Range: `bytes=${offset}-` } } : {}),
+      signal
+    })
+    if (!response.ok || !response.body) throw new Error(`Model download failed with HTTP ${response.status}`)
+    // A server that ignores the range sends the whole file again.
+    if (response.status !== 206) offset = 0
+    const output = createWriteStream(partialPath, { flags: offset > 0 ? "a" : "w" })
+    const readable = Readable.fromWeb(response.body as import("node:stream/web").ReadableStream)
+    readable.on("data", (chunk: Buffer) => {
+      offset += chunk.length
+      onProgress?.(offset)
+    })
+    await pipeline(readable, output, { signal })
   }
 
-  const output = createWriteStream(partialPath, { flags: offset > 0 ? "a" : "w" })
-  let downloaded = offset
-  const readable = Readable.fromWeb(response.body as import("node:stream/web").ReadableStream)
-  readable.on("data", (chunk: Buffer) => {
-    downloaded += chunk.length
-    onProgress?.(downloaded)
-  })
-  await pipeline(readable, output, { signal })
-
-  if (downloaded !== manifest.sizeBytes) {
-    throw new Error(`Downloaded size mismatch for ${manifest.path}: expected ${manifest.sizeBytes}, got ${downloaded}`)
+  if (offset !== manifest.sizeBytes) {
+    throw new Error(`Downloaded size mismatch for ${manifest.path}: expected ${manifest.sizeBytes}, got ${offset}`)
   }
   const actualHash = await sha256File(partialPath)
   if (actualHash !== manifest.sha256.toLowerCase()) {
@@ -244,10 +274,22 @@ function packageSize(manifest: ModelPackageManifest): number {
   return manifest.files.reduce((total, file) => total + file.sizeBytes, 0)
 }
 
+async function isInstalled(rootPath: string, manifest: ModelPackageManifest): Promise<boolean> {
+  const marker = await readMarker(join(rootPath, "installed.json"))
+  return marker?.id === manifest.id && marker.version === manifest.version && await hasAllFiles(rootPath, manifest)
+}
+
+async function hasAllFiles(rootPath: string, manifest: ModelPackageManifest): Promise<boolean> {
+  const files = manifest.unpack ?? manifest.files
+  const sizes = await Promise.all(files.map((file) => fileSize(join(rootPath, file.path))))
+  return files.every((file, index) => sizes[index] === file.sizeBytes)
+}
+
 async function partialBytes(rootPath: string, manifest: ModelPackageManifest): Promise<number> {
   let total = 0
   for (const file of manifest.files) {
-    total += Math.min(file.sizeBytes, await fileSize(join(rootPath, `${file.path}.partial`)))
+    const path = join(rootPath, file.path)
+    total += Math.min(file.sizeBytes, await fileSize(path) || await fileSize(`${path}.partial`))
   }
   return total
 }
